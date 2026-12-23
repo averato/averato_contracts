@@ -1,0 +1,33 @@
+// VoteAnchor: the public trace of a ring's vote (averato_payment_messenger docs/VOTING.md; the governance document's
+// GV-01, §3.3). A ballot is public only to the members of its ring, so NOTHING readable about a ballot goes on the
+// chain: after a vote closes, the Ledger writes ONE value per ring, proposal and version -- the root of a Merkle tree
+// over the ring's ballot records (each leaf is BLAKE2b-256 of 0x00 || the ballot's text, which carries a secret nonce).
+// Members check their own ballot against it inside the ring; the chain shows only that the record was sealed, and
+// when. No count, no member, no choice is stored here: a root over five ballots and over fifty are the same 32 bytes.
+//   - Only the writer (the Ledger's registrar key) anchors, and once: a root is never overwritten.
+@compiler >= 8
+
+include "String.aes"
+
+contract VoteAnchor =
+
+  record anchor = { root : bytes(32), at : int }
+  record state = { writer : address, anchors : map(string, anchor) }
+
+  datatype event = Anchored(string)                       // "<ring>|<proposal>|<version>"
+
+  entrypoint init(writer : address) : state = { writer = writer, anchors = {} }
+
+  entrypoint key(ring : string, proposal : string, version : int) : string =
+    String.concats([ring, "|", proposal, "|", Int.to_str(version)])
+
+  entrypoint root(ring : string, proposal : string, version : int) : option(anchor) =
+    Map.lookup(key(ring, proposal, version), state.anchors)
+
+  stateful entrypoint anchor(ring : string, proposal : string, version : int, root : bytes(32)) =
+    require(Call.caller == state.writer, "NOT_THE_WRITER")
+    require(version >= 1, "BAD_VERSION")
+    let k = key(ring, proposal, version)
+    require(!Map.member(k, state.anchors), "ALREADY_ANCHORED")
+    put(state{ anchors[k] = { root = root, at = Chain.timestamp } })
+    Chain.event(Anchored(k))

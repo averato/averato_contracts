@@ -1,0 +1,147 @@
+// AVERi: the investment token (docs/AVERATO_LEDGER_SPEC.md §7b, v0.8).
+// Used only to pay for partners' shares in the investment projects of the
+// Averato Investment Platform. Never mixed with AVER: this contract has no
+// link to AverToken or EnergyMint, and nothing converts one into the other.
+//
+// - 1 AVERi = 1 MWh (1 000 kWh) at the current euro price of a kWh, so
+//   1 kWh = 1 000 µAVERi (owner, 13 Dec 2026, rings spec OD-10). The Ledger
+//   works out the amount from the euros paid; the contract itself has no unit.
+// - AVERi is earmarked to one project: an investor's balance is per project.
+// - Created only by the issuer (the Ledger), when Averato Payments confirms
+//   that the euros reached that project's own company (ДПК) (D20).
+// - Destroyed only by the book keeper (VClaw), when the investor's shares are
+//   entered in the project's book of partners, or when a refund is confirmed
+//   (D21).
+// - It does not move between holders: no transfer, no approve, nothing
+//   payable, no sale back (to be decided later).
+// - Only verified investors hold it (the registrar's allowlist).
+@compiler >= 8
+
+include "String.aes"
+
+contract AveriToken =
+
+  record meta_info = { name : string, symbol : string, decimals : int }
+  record project = { company : address, active : bool }
+
+  record state =
+    { balances       : map(address * string, int),    // (investor, project) -> µAVERi
+      outstanding    : map(string, int),               // project -> µAVERi not yet turned into shares
+      projects       : map(string, project),
+      allowed        : map(address, bool),
+      total_supply   : int,
+      total_issued   : int,
+      total_retired  : int,
+      paused         : bool,
+      admin          : address,
+      issuer         : address,
+      registrar      : address,
+      book_keeper    : address }
+
+  // At most one non-indexed (string) value per event: "project|ref".
+  datatype event =
+      Issued(address, int, string)
+    | Retired(address, int, string)       // "shares|project|ref" or "refund|project|ref"
+    | ProjectSet(address, string)
+    | Allowed(address)
+    | Disallowed(address)
+    | Paused
+    | Unpaused
+    | RoleSet(address, string)
+
+  entrypoint init(admin : address, issuer : address, registrar : address, book_keeper : address) : state =
+    { balances = {}, outstanding = {}, projects = {}, allowed = {}, total_supply = 0, total_issued = 0, total_retired = 0,
+      paused = false, admin = admin, issuer = issuer, registrar = registrar, book_keeper = book_keeper }
+
+  // -- Reading -----------------------------------------------------------
+
+  entrypoint meta_info() : meta_info = { name = "AVERi", symbol = "AVERi", decimals = 6 }
+  entrypoint total_supply() : int = state.total_supply
+  entrypoint totals() : int * int = (state.total_issued, state.total_retired)
+  entrypoint balance(investor : address, project : string) : int = Map.lookup_default((investor, project), state.balances, 0)
+  entrypoint outstanding(project : string) : int = Map.lookup_default(project, state.outstanding, 0)
+  entrypoint project(id : string) : option(project) = Map.lookup(id, state.projects)
+  entrypoint allowed(a : address) : bool = Map.lookup_default(a, state.allowed, false)
+  entrypoint paused() : bool = state.paused
+  entrypoint roles() : address * address * address * address = (state.admin, state.issuer, state.registrar, state.book_keeper)
+
+  // -- Projects (admin) and investors (registrar) ----------------------------
+
+  // A project and the account of its own company (ДПК), which receives the euros.
+  stateful entrypoint set_project(id : string, company : address, active : bool) =
+    only(state.admin)
+    require(String.length(id) > 0 && String.length(id) =< 64, "BAD_PROJECT_ID")
+    put(state{ projects[id] = { company = company, active = active } })
+    Chain.event(ProjectSet(company, id))
+
+  stateful entrypoint allow(a : address) =
+    only(state.registrar)
+    put(state{ allowed[a] = true })
+    Chain.event(Allowed(a))
+
+  // A disallowed investor keeps its AVERi; only no new AVERi is issued to it.
+  stateful entrypoint disallow(a : address) =
+    only(state.registrar)
+    put(state{ allowed[a] = false })
+    Chain.event(Disallowed(a))
+
+  // -- Issuing and retiring ---------------------------------------------------
+
+  // The euros for `amount' µAVERi reached the project's company (D20).
+  stateful entrypoint issue(investor : address, project : string, amount : int, ref : string) =
+    only(state.issuer)
+    require(!state.paused, "PAUSED")
+    positive(amount)
+    require(allowed(investor), "INVESTOR_NOT_ALLOWED")
+    switch(Map.lookup(project, state.projects))
+      None => abort("UNKNOWN_PROJECT")
+      Some(p) => require(p.active, "PROJECT_INACTIVE")
+    put(state{ balances[(investor, project) = 0] @ b = b + amount,
+               outstanding[project = 0] @ o = o + amount,
+               total_supply @ t = t + amount,
+               total_issued @ t = t + amount })
+    Chain.event(Issued(investor, amount, String.concats([project, "|", ref])))
+
+  // The shares are entered in the book of partners ("shares"), or the euros
+  // were refunded ("refund"): the AVERi is destroyed (D21). Allowed while
+  // paused: retiring only ever lowers the supply.
+  stateful entrypoint retire(investor : address, project : string, amount : int, reason : string, ref : string) =
+    only(state.book_keeper)
+    positive(amount)
+    require(reason == "shares" || reason == "refund", "BAD_REASON")
+    let b = balance(investor, project)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    put(state{ balances[(investor, project)] = b - amount,
+               outstanding[project] @ o = o - amount,
+               total_supply @ t = t - amount,
+               total_retired @ t = t + amount })
+    Chain.event(Retired(investor, amount, String.concats([reason, "|", project, "|", ref])))
+
+  // -- Administration (admin: the 2-of-3 multisig) ------------------------------
+
+  stateful entrypoint pause() =
+    only(state.admin)
+    put(state{ paused = true })
+    Chain.event(Paused)
+
+  stateful entrypoint unpause() =
+    only(state.admin)
+    put(state{ paused = false })
+    Chain.event(Unpaused)
+
+  stateful entrypoint set_role(role : string, a : address) =
+    only(state.admin)
+    if(role == "admin")
+      put(state{ admin = a })
+    elif(role == "issuer")
+      put(state{ issuer = a })
+    elif(role == "registrar")
+      put(state{ registrar = a })
+    elif(role == "book_keeper")
+      put(state{ book_keeper = a })
+    else
+      abort("UNKNOWN_ROLE")
+    Chain.event(RoleSet(a, role))
+
+  function only(who : address) = require(Call.caller == who, "FORBIDDEN")
+  function positive(amount : int) = require(amount > 0, "AMOUNT_NOT_POSITIVE")

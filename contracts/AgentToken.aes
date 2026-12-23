@@ -1,0 +1,294 @@
+// AT: the Agent Ring's token (Averato Payment Rings v0.0.6 §9; averato_payment_rings docs/AGENT_RING.md).
+// 1 AT = 1 CT (AVER) at the bridge, 6 decimals.
+//
+// - Held only by agents (each with its principal, registered by the registrar) and by allowed holders: providers,
+//   producers, and contracts such as the AT instance of MarketEscrow. A person or company never holds AT.
+// - Created and destroyed only by the minter, the EnergyMint contract, which holds the bridge: a principal tops up its
+//   agent (its CT burned, the same AT minted to the agent), and AT is brought back (burned here, the same CT minted).
+//   So AT's supply always equals what was bridged in minus what was brought back.
+// - An agent spends within the limits its principal sets (per payment, per day, per 30-day period). Nothing moves until
+//   they are set.
+// - Bringing AT back (a burn) is signed by the holder. For an agent whose key the Ledger holds, its principal may
+//   sign instead. An own-key agent's AT can be moved only with the agent's own signature (agent peer protocol 2.3
+//   §9.3: nobody else can spend what the agent holds). There is one exception, so a lost agent's AT is not stuck for
+//   ever: its principal may bring it back once the agent has made no move for `dormant_days` (90).
+// - No fees, no interest, no approve / allowance; nothing payable.
+// - Paying by the agent's signed authorization (x402 for AVERa, agreed with FVLLMP 17 Dec 2026): anyone submits an
+//   authorization {from, to, amount, asset, network, reference, validBefore, nonce} signed with ed25519 by the `from'
+//   account's key over SHA-256("averato-x402-v1:" ++ JCS(authorization)) (final, eagent #129); each nonce once per agent, before
+//   validBefore, within the agent's limits as any payment. The signer reads what it signs; nobody else can move it.
+// - A replacement of an earlier AgentToken imports its agents, holders, balances and spending once (admin), before
+//   it is sealed by its first use.
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+// A contract that takes AT in a call (the AT MarketEscrow): told who paid how much, for what.
+contract interface AtReceiver =
+  entrypoint on_receive : (address, int, string) => unit
+
+contract AgentToken =
+
+  record meta_info = { name : string, symbol : string, decimals : int }
+  record agent = { principal : address, per_tx : int, per_day : int, per_period : int, own_key : bool, last_active : int }
+  record spent = { day : int, day_amount : int, period : int, period_amount : int }
+
+  record state =
+    { balances     : map(address, int),
+      agents       : map(address, agent),
+      holders      : map(address, bool),
+      spent        : map(address, spent),
+      total_supply : int,
+      paused       : bool,
+      admin        : address,
+      minter       : address,
+      registrar    : address,
+      network      : string,                   // the x402 network name, e.g. "averato:test-city"
+      auth_used    : map(string, bool),        // "<from>|<nonce>" of authorizations already paid
+      sealed       : bool }                    // no more imports
+
+  datatype event =
+      Transfer(address, address, int, string)
+    | Mint(address, int, string)
+    | Burn(address, int, string)
+    | AgentRegistered(address, address)
+    | HolderAllowed(address, bool)
+    | LimitsSet(address, int, int)
+    | RoleSet(address, string)
+    | Paused
+    | Unpaused
+    | Authorized(address, string)              // from, nonce
+    | Imported(address, int)
+    | Sealed
+
+  entrypoint init(admin : address, minter : address, registrar : address, network : string) : state =
+    require(String.length(network) > 0 && json_safe(network), "BAD_NETWORK")
+    { balances = {}, agents = {}, holders = {}, spent = {}, total_supply = 0, paused = false,
+      admin = admin, minter = minter, registrar = registrar, network = network, auth_used = {}, sealed = false }
+
+  // -- Reading -----------------------------------------------------------
+
+  entrypoint meta_info() : meta_info = { name = "AVERa", symbol = "AVERa", decimals = 6 }   // OD-10
+  entrypoint total_supply() : int = state.total_supply
+  entrypoint balance(a : address) : int = Map.lookup_default(a, state.balances, 0)
+  entrypoint agent(a : address) : option(agent) = Map.lookup(a, state.agents)
+  entrypoint principal_of(a : address) : option(address) =
+    switch(Map.lookup(a, state.agents))
+      None => None
+      Some(g) => Some(g.principal)
+  entrypoint may_hold(a : address) : bool = Map.member(a, state.agents) || Map.lookup_default(a, state.holders, false)
+  entrypoint spent_of(a : address) : option(spent) = Map.lookup(a, state.spent)
+  entrypoint roles() : address * address * address = (state.admin, state.minter, state.registrar)
+  entrypoint network() : string = state.network
+  entrypoint is_authorization_used(from : address, nonce : string) : bool = Map.member(auth_key(from, nonce), state.auth_used)
+  entrypoint sealed() : bool = state.sealed
+
+  // The exact bytes an agent signs (their SHA-256), for a client to check its own encoding against.
+  entrypoint authorization_text(from : address, to : address, amount : int, reference : string, valid_before : int,
+                                nonce : string) : string =
+    jcs(from, to, amount, reference, valid_before, nonce)
+
+  // -- Who may hold AT (registrar) --------------------------------------------------
+
+  // An agent and its principal; own_key: the agent holds its own key. Until the principal sets limits, the agent can
+  // send nothing.
+  stateful entrypoint register_agent(a : address, principal : address, own_key : bool) =
+    only(state.registrar)
+    require(a != principal, "SAME_ACCOUNT")
+    put(state{ agents[a] = { principal = principal, per_tx = 0, per_day = 0, per_period = 0, own_key = own_key,
+                             last_active = Chain.timestamp } })
+    Chain.event(AgentRegistered(a, principal))
+
+  // A provider, producer or contract that may hold AT (and bring its own AT out to its CT).
+  stateful entrypoint allow_holder(a : address, allowed : bool) =
+    only(state.registrar)
+    put(state{ holders[a] = allowed })
+    Chain.event(HolderAllowed(a, allowed))
+
+  // The principal sets its agent's limits, in µAT.
+  stateful entrypoint set_limits(a : address, per_tx : int, per_day : int, per_period : int) =
+    let g = switch(Map.lookup(a, state.agents))
+      None => abort("NOT_AN_AGENT")
+      Some(x) => x
+    require(Call.caller == g.principal, "FORBIDDEN")
+    require(per_tx >= 0 && per_day >= per_tx && per_period >= per_day, "BAD_LIMITS")
+    put(state{ agents[a] = g{ per_tx = per_tx, per_day = per_day, per_period = per_period } })
+    Chain.event(LimitsSet(a, per_tx, per_day))
+
+  // -- Creating and destroying AT (the bridge, in EnergyMint) -------------------------
+
+  stateful entrypoint mint(to : address, amount : int, ref : string) =
+    only(state.minter)
+    not_paused()
+    seal_on_use()
+    positive(amount)
+    require(may_hold(to), "RECIPIENT_NOT_ALLOWED")
+    put(state{ balances[to = 0] @ b = b + amount, total_supply @ t = t + amount })
+    Chain.event(Mint(to, amount, ref))
+
+  // Can this signer bring back what `from' holds? The holder itself always; an agent's principal if the Ledger holds
+  // the agent's key, or if an own-key agent has been dormant for 90 days.
+  entrypoint may_bring_back(from : address, signer : address) : bool =
+    if(signer == from) true
+    else switch(Map.lookup(from, state.agents))
+      None => false
+      Some(g) => g.principal == signer && (!g.own_key || Chain.timestamp - g.last_active >= 90 * 86400000)
+
+  // AT brought back (see may_bring_back). Allowed while paused.
+  stateful entrypoint burn(from : address, amount : int, ref : string) =
+    only(state.minter)
+    positive(amount)
+    require(may_bring_back(from, Call.origin), "NOT_SIGNED_BY_HOLDER")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    put(state{ balances[from] = b - amount, total_supply @ t = t - amount })
+    Chain.event(Burn(from, amount, ref))
+
+  // -- Payments in AT ----------------------------------------------------------------
+
+  stateful entrypoint transfer(to : address, amount : int, ref : string) =
+    let from = Call.caller
+    move(from, to, amount, ref)
+
+  // Paying into a contract (the AT MarketEscrow), which is told who paid how much, for what.
+  stateful entrypoint transfer_call(c : AtReceiver, amount : int, ref : string) =
+    let from = Call.caller
+    move(from, c.address, amount, ref)
+    c.on_receive(from, amount, ref)
+
+  // Paid by the agent's signed authorization (x402 `exact' for AVERa): anyone may submit it (the platform's
+  // facilitator, usually); the payment is the agent's own, within its limits.
+  stateful entrypoint transfer_with_authorization(from : address, to : address, amount : int, reference : string,
+                                                  valid_before : int, nonce : string, sig : signature) =
+    require(Map.member(from, state.agents), "NOT_AN_AGENT")
+    require(Chain.timestamp < valid_before * 1000, "AUTHORIZATION_EXPIRED")
+    require(String.length(nonce) == 64 && hex(nonce), "BAD_NONCE")
+    require(String.length(reference) =< 512 && json_safe(reference), "BAD_REFERENCE")
+    let k = auth_key(from, nonce)
+    require(!Map.member(k, state.auth_used), "AUTHORIZATION_USED")
+    let msg = Crypto.sha256(String.concat("averato-x402-v1:", jcs(from, to, amount, reference, valid_before, nonce)))
+    require(Crypto.verify_sig(msg, from, sig), "BAD_SIGNATURE")
+    put(state{ auth_used[k] = true })
+    move(from, to, amount, String.concat("x402|", nonce))
+    Chain.event(Authorized(from, nonce))
+
+  // -- Replacing an earlier AgentToken (admin, once, before first use) --------------------------
+
+  stateful entrypoint import_agent(a : address, principal : address, per_tx : int, per_day : int, per_period : int,
+                                   own_key : bool, last_active : int) =
+    importing()
+    put(state{ agents[a] = { principal = principal, per_tx = per_tx, per_day = per_day, per_period = per_period,
+                             own_key = own_key, last_active = last_active } })
+    Chain.event(AgentRegistered(a, principal))
+
+  stateful entrypoint import_holder(a : address) =
+    importing()
+    put(state{ holders[a] = true })
+    Chain.event(HolderAllowed(a, true))
+
+  stateful entrypoint import_balance(a : address, amount : int) =
+    importing()
+    positive(amount)
+    require(may_hold(a), "RECIPIENT_NOT_ALLOWED")
+    require(!Map.member(a, state.balances), "ALREADY_IMPORTED")
+    put(state{ balances[a] = amount, total_supply @ t = t + amount })
+    Chain.event(Imported(a, amount))
+
+  stateful entrypoint import_spent(a : address, day : int, day_amount : int, period : int, period_amount : int) =
+    importing()
+    put(state{ spent[a] = { day = day, day_amount = day_amount, period = period, period_amount = period_amount } })
+
+  stateful entrypoint seal() =
+    only(state.admin)
+    put(state{ sealed = true })
+    Chain.event(Sealed)
+
+  // -- Administration ----------------------------------------------------------------
+
+  stateful entrypoint pause() =
+    only(state.admin)
+    put(state{ paused = true })
+    Chain.event(Paused)
+
+  stateful entrypoint unpause() =
+    only(state.admin)
+    put(state{ paused = false })
+    Chain.event(Unpaused)
+
+  stateful entrypoint set_role(role : string, a : address) =
+    only(state.admin)
+    if(role == "admin") put(state{ admin = a })
+    elif(role == "minter") put(state{ minter = a })
+    elif(role == "registrar") put(state{ registrar = a })
+    else abort("UNKNOWN_ROLE")
+    Chain.event(RoleSet(a, role))
+
+  // -- Helpers ---------------------------------------------------------------------
+
+  stateful function move(from : address, to : address, amount : int, ref : string) =
+    not_paused()
+    seal_on_use()
+    positive(amount)
+    require(may_hold(from), "SENDER_NOT_ALLOWED")
+    require(may_hold(to), "RECIPIENT_NOT_ALLOWED")
+    require(from != to, "SAME_ACCOUNT")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ balances[to = 0] @ c = c + amount })
+    touch(from)
+    Chain.event(Transfer(from, to, amount, ref))
+
+  // An agent's last move (for the dormant rule).
+  stateful function touch(a : address) =
+    switch(Map.lookup(a, state.agents))
+      None => ()
+      Some(g) => put(state{ agents[a] = g{ last_active = Chain.timestamp } })
+
+  // An agent's spending against its limits: per payment, per UTC day, per 30-day period.
+  stateful function count_limited(a : address, amount : int) =
+    switch(Map.lookup(a, state.agents))
+      None => ()
+      Some(l) =>
+        let day = Chain.timestamp / 86400000
+        let period = day / 30
+        let s0 = Map.lookup_default(a, state.spent, { day = day, day_amount = 0, period = period, period_amount = 0 })
+        let d = if(s0.day == day) s0.day_amount else 0
+        let p = if(s0.period == period) s0.period_amount else 0
+        require(amount =< l.per_tx, "OVER_LIMIT_PER_TRANSFER")
+        require(d + amount =< l.per_day, "OVER_LIMIT_PER_DAY")
+        require(p + amount =< l.per_period, "OVER_LIMIT_PER_PERIOD")
+        put(state{ spent[a] = { day = day, day_amount = d + amount, period = period, period_amount = p + amount } })
+
+  function importing() =
+    only(state.admin)
+    require(!state.sealed, "SEALED")
+
+  stateful function seal_on_use() =
+    if(!state.sealed) put(state{ sealed = true })
+
+  function auth_key(from : address, nonce : string) : string = String.concats([Address.to_str(from), "|", nonce])
+
+  // RFC 8785 (JCS) of the authorization: all values strings, members in their sorted order. JCS escapes only ", \ and
+  // control characters; the reference is refused if it holds any (json_safe), and every other value is made of
+  // characters that need none, so the text is exactly what a JCS library produces.
+  function jcs(from : address, to : address, amount : int, reference : string, valid_before : int, nonce : string) : string =
+    String.concats(["{\"amount\":\"", Int.to_str(amount), "\",\"asset\":\"AVERa\",\"from\":\"", Address.to_str(from),
+                    "\",\"network\":\"", state.network, "\",\"nonce\":\"", nonce, "\",\"reference\":\"", reference,
+                    "\",\"to\":\"", Address.to_str(to), "\",\"validBefore\":\"", Int.to_str(valid_before), "\"}"])
+
+  function json_safe(s : string) : bool = List.all(json_safe_char, String.to_list(s))
+  function json_safe_char(c : char) : bool =
+    let n = Char.to_int(c)
+    n >= 32 && n != 34 && n != 92
+
+  function hex(s : string) : bool = List.all(hex_char, String.to_list(s))
+  function hex_char(c : char) : bool =
+    let n = Char.to_int(c)
+    (n >= 48 && n =< 57) || (n >= 97 && n =< 102)
+
+  function only(who : address) = require(Call.caller == who, "FORBIDDEN")
+  function not_paused() = require(!state.paused, "PAUSED")
+  function positive(amount : int) = require(amount > 0, "AMOUNT_NOT_POSITIVE")

@@ -1,0 +1,123 @@
+// The authorization contract of a person's account (owner, 20 Dec 2026; replaces CompanyAuth for new accounts): a
+// generalized account controlled by the person's own Ethereum wallet, signing exactly as before (EIP-191
+// personal_sign of "Averato AVER\nTransaction: <tx hash, hex>\nNetwork: aver"). Averato has no power over it.
+//
+// The key changes only
+//   - by the account's own transaction (change_key, signed with the current key), or
+//   - by recovery (P-6): the person names up to 5 trusted contacts (their wallets) and how many must confirm
+//     (2 of 3 by default in the Messenger); enough of them sign the recovery text for a new wallet; after the waiting
+//     period (3 days) anyone finishes it. Until then the current key still works, so the person's old phone can cancel.
+//
+// CompanyAuth's change_key accepted any direct caller (found 20 Dec 2026). Here the account's own address is taken
+// when it is created (Call.origin of the account's attach transaction), and only it may change the key or the
+// contacts.
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+contract PersonAuth =
+
+  record recovery = { new_eth : bytes(20), ready_at : int, confirmed_by : list(bytes(20)) }
+  record state = { eth : bytes(20), nonce : int, owner : address, contacts : list(bytes(20)), needed : int,
+                   delay : int, pending : option(recovery), recoveries : int }
+
+  datatype event = KeyChanged(bytes(20)) | ContactsSet(int, int) | RecoveryStarted(bytes(20), int)
+                 | RecoveryCancelled | Recovered(bytes(20))
+
+  // delay: the waiting period in milliseconds (3 days in the Messenger).
+  entrypoint init(eth : bytes(20), delay : int) : state =
+    require(delay >= 0, "BAD_DELAY")
+    { eth = eth, nonce = 1, owner = Call.origin, contacts = [], needed = 0, delay = delay, pending = None, recoveries = 0 }
+
+  entrypoint eth_address() : bytes(20) = state.eth
+  entrypoint next_nonce() : int = state.nonce
+  entrypoint owner() : address = state.owner
+  entrypoint contacts() : list(bytes(20)) = state.contacts
+  entrypoint needed() : int = state.needed
+  entrypoint delay() : int = state.delay
+  entrypoint pending() : option(recovery) = state.pending
+  entrypoint message_for(h : hash) : string = message(h)
+
+  // The text each trusted contact signs to confirm moving this account to `new_eth' (this recovery only: the
+  // count of finished recoveries is in it, so an old confirmation cannot be used again).
+  entrypoint recovery_message(new_eth : bytes(20)) : string = rec_message(new_eth)
+
+  // Called by the node for every meta-transaction of this account.
+  stateful entrypoint authorize(n : int, sig : bytes(65)) : bool =
+    require(n == state.nonce, "BAD_NONCE")
+    switch(Auth.tx_hash)
+      None => abort("NO_TX_HASH")
+      Some(h) =>
+        put(state{ nonce = n + 1 })
+        Crypto.ecverify_secp256k1(personal_sign_hash(message(h)), state.eth, v_first(sig))
+
+  // The account's own transaction: a new wallet (also ends a recovery under way).
+  stateful entrypoint change_key(new_eth : bytes(20)) =
+    only_owner()
+    put(state{ eth = new_eth, pending = None })
+    Chain.event(KeyChanged(new_eth))
+
+  // The account's own transaction: its trusted contacts and how many must confirm (none: no recovery possible).
+  stateful entrypoint set_contacts(contacts : list(bytes(20)), needed : int) =
+    only_owner()
+    let n = List.length(contacts)
+    require(n =< 5, "TOO_MANY_CONTACTS")
+    require(List.length(unique(contacts)) == n, "DUPLICATE_CONTACT")
+    require(!List.contains(state.eth, contacts), "OWN_KEY_AS_CONTACT")
+    require((n == 0 && needed == 0) || (needed >= 1 && needed =< n), "BAD_NEEDED")
+    put(state{ contacts = contacts, needed = needed })
+    Chain.event(ContactsSet(n, needed))
+
+  // Anyone (the person's new phone, through the Ledger): a new wallet, confirmed by enough trusted contacts. The
+  // account moves to it once the waiting period has passed (finish_recovery).
+  stateful entrypoint start_recovery(new_eth : bytes(20), confirmations : list(bytes(65))) =
+    require(state.needed > 0, "NO_CONTACTS")
+    require(state.pending == None, "RECOVERY_UNDER_WAY")
+    require(new_eth != state.eth, "SAME_KEY")
+    let h = personal_sign_hash(rec_message(new_eth))
+    let by = List.filter((c) => List.any((s) => Crypto.ecverify_secp256k1(h, c, v_first(s)), confirmations), state.contacts)
+    require(List.length(by) >= state.needed, "NOT_ENOUGH_CONFIRMATIONS")
+    let ready = Chain.timestamp + state.delay
+    put(state{ pending = Some({ new_eth = new_eth, ready_at = ready, confirmed_by = by }) })
+    Chain.event(RecoveryStarted(new_eth, ready))
+
+  // The account's own transaction (its current key, e.g. the old phone): not me, stop it.
+  stateful entrypoint cancel_recovery() =
+    only_owner()
+    require(state.pending != None, "NO_RECOVERY")
+    put(state{ pending = None })
+    Chain.event(RecoveryCancelled)
+
+  // Anyone, once the waiting period has passed: the account now answers to the new wallet.
+  stateful entrypoint finish_recovery() =
+    switch(state.pending)
+      None => abort("NO_RECOVERY")
+      Some(r) =>
+        require(Chain.timestamp >= r.ready_at, "TOO_EARLY")
+        put(state{ eth = r.new_eth, pending = None, recoveries = state.recoveries + 1 })
+        Chain.event(Recovered(r.new_eth))
+
+  // -- helpers --------------------------------------------------------------------------------------------------
+
+  function only_owner() = require(Call.caller == state.owner, "FORBIDDEN")
+
+  function message(h : hash) : string =
+    String.concat("Averato AVER\nTransaction: ", String.concat(hex32(h), "\nNetwork: aver"))
+
+  function rec_message(new_eth : bytes(20)) : string =
+    String.concats(["Averato recovery\nAccount: ", Address.to_str(state.owner), "\nNew wallet: 0x",
+                    String.to_lower(Bytes.to_str(new_eth)), "\nRecovery: ", Int.to_str(state.recoveries + 1), "\nNetwork: aver"])
+
+  function personal_sign_hash(msg : string) : hash =
+    let prefix = String.concat("\x19Ethereum Signed Message:\n", Int.to_str(String.length(msg)))
+    Crypto.sha3(String.concat(prefix, msg))
+
+  function v_first(sig : bytes(65)) : bytes(65) =
+    let (rs, v) = Bytes.split(sig) : bytes(64) * bytes(1)
+    Bytes.concat(v, rs)
+
+  function hex32(h : hash) : string = String.to_lower(Bytes.to_str(h))
+
+  function unique(xs : list(bytes(20))) : list(bytes(20)) =
+    List.foldl((acc, x) => if(List.contains(x, acc)) acc else x :: acc, [], xs)

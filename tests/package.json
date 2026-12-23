@@ -1,0 +1,13 @@
+{
+  "name": "averato-ledger-chain-tests",
+  "private": true,
+  "type": "module",
+  "description": "L1 tests of the AVER contracts on a local æternity node (docs/AVERATO_LEDGER_SPEC.md §15)",
+  "scripts": {
+    "test": "node --test --test-concurrency=1"
+  },
+  "dependencies": {
+    "@aeternity/aepp-sdk": "^15.0.1",
+    "ethers": "^6.17.0"
+  }
+}

@@ -1,0 +1,455 @@
+// EnergyMint: the only way AVER comes into being (docs/AVERATO_LEDGER_SPEC.md
+// §5.3, v0.6). 1 AVER = 1 kWh, amounts in µAVER = µkWh (mWh).
+//
+// - A licensed producer's meter reports its output per hour; a consumer's
+//   meter inside the ecosystem (a vending machine, a DGX node, a charger)
+//   reports what it used per hour. Each reading is signed by the meter's own
+//   key and submitted by an attester (the Ledger's meter gateway, which also
+//   checks it against the grid operator's data).
+// - A consumer's reading is matched with its producer's output for the same
+//   hour. Only the matched energy is created as AVER, to the producer, and it
+//   becomes the consumer's debt: energy produced but not used inside the
+//   ecosystem creates nothing, and no more than was produced is ever created.
+// - The consumer settles its debt from the AVER it earns by selling goods and
+//   services; settling destroys that AVER (AverToken.settle_burn).
+// - Debt is due by the end of its cycle (`cycle_hours'). While a consumer has
+//   debt from an earlier cycle it is `restricted': no new credit or issuance.
+//   A company's new deliveries are then also refused, and `blocked(consumer)'
+//   tells the producer's supply relay to stop. A household is never blocked:
+//   its electricity is not stopped by the Ledger and its deliveries continue
+//   (owner's decision C8, Payment Rings: no household loses electricity).
+// - Interest-free credit lines (Payment Rings TR-033 to TR-035), opened and
+//   sized by the admin; no interest, no fee, ever:
+//   * a household's essential line is used only for electricity: settling with
+//     it turns part of the electricity debt into credit debt, creating no AVER
+//     (`settle_with_credit', signed by the household, owner's decision C4);
+//   * a firm's line is drawn as new AVER into its own account (`draw');
+//   * either is repaid by burning the member's own AVER (`repay').
+//   total_minted counts energy and firm draws; total_settled counts every burn.
+// - The bridge between the Consumer Ring and the Agent Ring (TR-040, TR-042):
+//   a principal tops up its own agent (its CT burned, the same AT minted to the
+//   agent), within its ceiling over all its agents (TR-039) and never while it
+//   is restricted; AT is brought back by the agent or its principal (AT burned,
+//   the same CT minted to the principal, or to a provider holding its own AT).
+// - So at every block: AverToken.total_supply == total_minted - total_settled
+//   == the consumers' electricity debts + the credit drawn on every line
+//   - what is bridged into AT + what is brought back;
+//   and AgentToken.total_supply == bridged_in - bridged_out.
+// - Replacing this contract (tools/redeploy-energy-mint.mjs): until it is
+//   sealed, the admin may import producers' starting hours, consumers with
+//   their debts, and the totals of the contract it replaces. The first reading
+//   or settlement seals it, as does `seal()'; nothing is imported after that.
+//   A producer's readings before its starting hour are refused, so no hour
+//   already counted by the old contract can create AVER again.
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+contract interface Token =
+  entrypoint mint_energy : (address, int, string) => unit
+  entrypoint settle_burn : (address, int, string) => unit
+  entrypoint balance : (address) => int
+  entrypoint autosettle_room : (address) => int
+
+contract interface At =
+  entrypoint mint : (address, int, string) => unit
+  entrypoint burn : (address, int, string) => unit
+  entrypoint principal_of : (address) => option(address)
+
+contract EnergyMint =
+
+  record producer = { meter : address, capacity_w : int, licence : string, active : bool }
+  record consumer = { producer : address, meter : address, debt : int, debt_cycle : int, active : bool }
+  record line = { kind : string, limit : int, drawn : int }        // kind: "essential" or "firm"
+
+  record state =
+    { token         : Token,
+      admin         : address,
+      attesters     : list(address),
+      cycle_hours   : int,
+      producers     : map(address, producer),
+      consumers     : map(address, consumer),
+      produced      : map(address * int, int),     // (producer, hour) -> µkWh produced
+      allocated     : map(address * int, int),     // (producer, hour) -> µkWh matched to consumers
+      delivered     : map(address * int, bool),    // (consumer, hour) recorded
+      total_minted  : int,
+      total_settled : int,
+      households    : map(address, bool),        // consumers that are households (C8)
+      from_hour     : map(address, int),         // a migrated producer's first hour in this contract
+      sealed        : bool,                      // no more imports
+      lines         : map(address, line),        // interest-free credit lines
+      at            : option(At),                // the Agent Ring's token
+      ceilings      : map(address, int),         // a principal's ceiling over all its agents (µAT)
+      bridged       : map(address, int),         // what a principal has bridged in and not yet brought back
+      bridged_in    : int,
+      bridged_out   : int,
+      operator      : option(address),           // routine registration (D6 option D): consumers, households, lines
+      operator_line_cap : int,                   // the largest line limit the operator may set (µAVER)
+      autosettle_line : map(address, bool) }     // a household lets automatic settlement draw its essential line
+
+  datatype event =
+      ProducerSet(address, int)
+    | ConsumerSet(address, address)
+    | Produced(address, int, int)
+    | Delivered(address, int, int)              // consumer, hour, µkWh created
+    | Settled(address, int)
+    | HouseholdSet(address, bool)
+    | LineSet(address, string, int)
+    | SettledWithCredit(address, int, int)      // consumer, from its money, from its essential line
+    | Drawn(address, int)
+    | Repaid(address, int)
+    | CeilingSet(address, int)
+    | BridgedIn(address, address, int)          // principal, agent, amount
+    | BridgedOut(address, address, int)         // holder, to, amount
+    | Imported(address, int)                    // a consumer and its debt, from the contract this one replaces
+    | Sealed
+    | OperatorSet(int)                          // the operator's line cap (the operator itself in the call)
+
+  entrypoint init(token : Token, admin : address, attesters : list(address), cycle_hours : int) : state =
+    require(cycle_hours > 0, "BAD_CYCLE")
+    { token = token, admin = admin, attesters = attesters, cycle_hours = cycle_hours,
+      producers = {}, consumers = {}, produced = {}, allocated = {}, delivered = {},
+      total_minted = 0, total_settled = 0, households = {}, from_hour = {}, sealed = false, lines = {},
+      at = None, ceilings = {}, bridged = {}, bridged_in = 0, bridged_out = 0, operator = None, operator_line_cap = 0,
+      autosettle_line = {} }
+
+  // -- Reading -------------------------------------------------------------
+
+  entrypoint producer(a : address) : option(producer) = Map.lookup(a, state.producers)
+  entrypoint consumer(a : address) : option(consumer) = Map.lookup(a, state.consumers)
+  entrypoint produced(p : address, hour : int) : int = Map.lookup_default((p, hour), state.produced, 0)
+  entrypoint allocated(p : address, hour : int) : int = Map.lookup_default((p, hour), state.allocated, 0)
+  entrypoint totals() : int * int = (state.total_minted, state.total_settled)
+  entrypoint cycle_of(hour : int) : int = hour / state.cycle_hours
+
+  // Should the producer's supply to this consumer be stopped now? Never for a
+  // household (C8); for a company, while it has debt from an earlier cycle.
+  entrypoint blocked(c : address) : bool =
+    switch(Map.lookup(c, state.consumers))
+      None => true
+      Some(k) => !household(c) && overdue(k, now_cycle())
+
+  // Is this consumer restricted now: no new credit or issuance until its debt
+  // from an earlier cycle is settled? For every consumer, household or company.
+  entrypoint restricted(c : address) : bool =
+    switch(Map.lookup(c, state.consumers))
+      None => false
+      Some(k) => overdue(k, now_cycle())
+
+  entrypoint household(c : address) : bool = Map.lookup_default(c, state.households, false)
+  entrypoint is_sealed() : bool = state.sealed
+  entrypoint line(a : address) : option(line) = Map.lookup(a, state.lines)
+  entrypoint ceiling(p : address) : int = Map.lookup_default(p, state.ceilings, 0)
+  entrypoint bridged(p : address) : int = Map.lookup_default(p, state.bridged, 0)
+  entrypoint bridge_totals() : int * int = (state.bridged_in, state.bridged_out)
+  entrypoint from_hour(p : address) : int = Map.lookup_default(p, state.from_hour, 0)
+
+  // The exact text a meter signs (its blake2b-256 hash, with the meter's
+  // ed25519 key): kind is "production" or "consumption".
+  entrypoint reading_text(kind : string, a : address, hour : int, amount : int) : string =
+    String.concats(["AVER meter reading|", kind, "|", Address.to_str(a), "|", Int.to_str(hour), "|",
+                    Int.to_str(amount), "|aver"])
+
+  // -- The operator (owner's decision D6, option D, 17 Dec 2026) ------------------------
+  // The 2-of-3 multisig keeps the rare acts (producers, roles, replacing the contract, the operator itself); a key on
+  // the platform's server, the operator, does routine registration: consumers, households, and credit lines up to a
+  // cap the multisig sets (lowering a line is always allowed).
+
+  entrypoint operator() : option(address) * int = (state.operator, state.operator_line_cap)
+
+  stateful entrypoint set_operator(op : option(address), line_cap : int) =
+    only(state.admin)
+    require(line_cap >= 0, "BAD_AMOUNT")
+    put(state{ operator = op, operator_line_cap = line_cap })
+    Chain.event(OperatorSet(line_cap))
+
+  // -- Registration (producers: the admin, the 2-of-3 multisig; consumers: the admin or the operator) --------
+
+  // A licensed producer: its account, its meter's key, its rated capacity in
+  // watts, and an opaque reference to its licence (no personal data, R5).
+  stateful entrypoint set_producer(a : address, meter : address, capacity_w : int, licence : string, active : bool) =
+    only(state.admin)
+    require(capacity_w > 0, "BAD_CAPACITY")
+    put(state{ producers[a] = { meter = meter, capacity_w = capacity_w, licence = licence, active = active } })
+    Chain.event(ProducerSet(a, capacity_w))
+
+  // A consumer inside the ecosystem, supplied by one producer. Changing its
+  // producer or meter keeps its debt.
+  stateful entrypoint set_consumer(a : address, producer : address, meter : address, active : bool) =
+    admin_or_operator()
+    require(Map.member(producer, state.producers), "UNKNOWN_PRODUCER")
+    let k0 = Map.lookup_default(a, state.consumers, { producer = producer, meter = meter, debt = 0, debt_cycle = 0, active = active })
+    put(state{ consumers[a] = k0{ producer = producer, meter = meter, active = active } })
+    Chain.event(ConsumerSet(a, producer))
+
+  // Mark a consumer as a household (or not). Its debt is kept either way.
+  stateful entrypoint set_household(a : address, is_household : bool) =
+    admin_or_operator()
+    require(Map.member(a, state.consumers), "UNKNOWN_CONSUMER")
+    put(state{ households[a] = is_household })
+    Chain.event(HouseholdSet(a, is_household))
+
+  // -- Interest-free credit lines (TR-033 to TR-035) ----------------------------------
+
+  // Open a line or change its limit (admin). An essential line is for a
+  // household consumer only. A limit below what is drawn stops new draws.
+  stateful entrypoint set_line(a : address, kind : string, limit : int) =
+    admin_or_operator()
+    require(limit >= 0, "BAD_AMOUNT")
+    require(kind == "essential" || kind == "firm", "BAD_KIND")
+    if(kind == "essential") require(household(a), "NOT_A_HOUSEHOLD")
+    let l0 = Map.lookup_default(a, state.lines, { kind = kind, limit = 0, drawn = 0 })
+    require(l0.kind == kind, "OTHER_KIND")
+    // the operator raises a line only up to its cap; lowering is always allowed
+    if(Call.caller != state.admin) require(limit =< l0.limit || limit =< state.operator_line_cap, "ABOVE_OPERATOR_CAP")
+    put(state{ lines[a] = l0{ limit = limit } })
+    Chain.event(LineSet(a, kind, limit))
+
+  // A household settles its electricity debt partly from its own AVER (burned)
+  // and partly from its essential line: that part of the debt becomes credit
+  // debt, and no AVER is created. Its own transaction: the signed text names
+  // both amounts (C4).
+  stateful entrypoint settle_with_credit(from_balance : int, from_credit : int, ref : string) =
+    let c = Call.caller
+    let k = switch(Map.lookup(c, state.consumers))
+      None => abort("NOT_A_CONSUMER")
+      Some(x) => x
+    let l = switch(Map.lookup(c, state.lines))
+      None => abort("NO_LINE")
+      Some(x) => x
+    require(l.kind == "essential", "NOT_ESSENTIAL")
+    require(from_balance >= 0 && from_credit > 0 && from_balance + from_credit =< k.debt, "OVER_DEBT")
+    require(l.drawn + from_credit =< l.limit, "CREDIT_LIMIT")
+    seal_on_use()
+    put(state{ consumers[c] = k{ debt = k.debt - from_balance - from_credit },
+               lines[c] = l{ drawn = l.drawn + from_credit },
+               total_settled @ t = t + from_balance })
+    if(from_balance > 0) state.token.settle_burn(c, from_balance, ref)
+    Chain.event(SettledWithCredit(c, from_balance, from_credit))
+
+  // -- Automatic settlement (P-2) -----------------------------------------------------------
+  // A consumer's bill is settled without it signing each time, but only within what it allowed itself: its standing
+  // instruction in AverToken (how much of its own AVER per 30 days), and for a household its own choice here to let the
+  // rest come from its essential line. Anyone may call it (the Ledger, each cycle); it acts only once a cycle has
+  // closed with debt, and never takes more than the debt.
+
+  entrypoint autosettle_uses_line(c : address) : bool = Map.lookup_default(c, state.autosettle_line, false)
+
+  stateful entrypoint set_autosettle_line(use : bool) =
+    let c = Call.caller
+    require(Map.member(c, state.consumers), "NOT_A_CONSUMER")
+    put(state{ autosettle_line[c] = use })
+
+  stateful entrypoint autosettle(c : address, ref : string) =
+    let k = switch(Map.lookup(c, state.consumers))
+      None => abort("NOT_A_CONSUMER")
+      Some(x) => x
+    require(overdue(k, now_cycle()), "NOTHING_DUE")
+    let from_balance = min(k.debt, min(state.token.balance(c), state.token.autosettle_room(c)))
+    let rest = k.debt - from_balance
+    let from_credit =
+      switch(Map.lookup(c, state.lines))
+        Some(l) => if(rest > 0 && l.kind == "essential" && household(c) && autosettle_uses_line(c)) min(rest, l.limit - l.drawn) else 0
+        None => 0
+    require(from_balance + from_credit > 0, "NOTHING_ALLOWED")
+    seal_on_use()
+    put(state{ consumers[c] = k{ debt = k.debt - from_balance - from_credit }, total_settled @ t = t + from_balance })
+    if(from_credit > 0) put(state{ lines[c] @ l = l{ drawn = l.drawn + from_credit } })
+    if(from_balance > 0) state.token.settle_burn(c, from_balance, String.concat("auto|", ref))
+    Chain.event(SettledWithCredit(c, from_balance, from_credit))
+
+  // A firm draws on its line: new AVER into its own account.
+  stateful entrypoint draw(amount : int, ref : string) =
+    let c = Call.caller
+    let l = switch(Map.lookup(c, state.lines))
+      None => abort("NO_LINE")
+      Some(x) => x
+    require(l.kind == "firm", "NOT_A_FIRM_LINE")
+    require(amount > 0 && l.drawn + amount =< l.limit, "CREDIT_LIMIT")
+    seal_on_use()
+    put(state{ lines[c] = l{ drawn = l.drawn + amount }, total_minted @ t = t + amount })
+    state.token.mint_energy(c, amount, String.concats(["credit|", ref]))
+    Chain.event(Drawn(c, amount))
+
+  // Repay a line from the member's own AVER, which is burned.
+  stateful entrypoint repay(amount : int, ref : string) =
+    let c = Call.caller
+    let l = switch(Map.lookup(c, state.lines))
+      None => abort("NO_LINE")
+      Some(x) => x
+    require(amount > 0 && amount =< l.drawn, "OVER_DRAWN")
+    seal_on_use()
+    put(state{ lines[c] = l{ drawn = l.drawn - amount }, total_settled @ t = t + amount })
+    state.token.settle_burn(c, amount, ref)
+    Chain.event(Repaid(c, amount))
+
+  // -- The bridge to the Agent Ring (TR-039, TR-040, TR-042) ------------------------------
+
+  stateful entrypoint set_agent_token(t : At) =
+    only(state.admin)
+    put(state{ at = Some(t) })
+
+  // A principal limits what all its agents may hold together (its own transaction).
+  stateful entrypoint set_ceiling(c : int) =
+    require(c >= 0, "BAD_AMOUNT")
+    put(state{ ceilings[Call.caller] = c })
+    Chain.event(CeilingSet(Call.caller, c))
+
+  // A principal tops up its own agent: its CT burned, the same AT minted to the agent. Never while the principal
+  // is restricted (overdue electricity debt); never above its ceiling. The Ledger service also keeps it within what
+  // is left after the principal's essential cover (essential first, S-10).
+  stateful entrypoint bridge_in(agent : address, amount : int, ref : string) =
+    let p = Call.caller
+    let t = agent_token()
+    require(t.principal_of(agent) == Some(p), "NOT_YOUR_AGENT")
+    require(!restricted(p), "BLOCKED_UNSETTLED_DEBT")
+    require(amount > 0 && bridged(p) + amount =< ceiling(p), "CEILING_EXCEEDED")
+    put(state{ bridged[p] = bridged(p) + amount, bridged_in @ b = b + amount, total_settled @ s = s + amount })
+    state.token.settle_burn(p, amount, String.concats(["bridge|", ref]))
+    t.mint(agent, amount, ref)
+    Chain.event(BridgedIn(p, agent, amount))
+
+  // AT brought back, signed by the holder or (for an agent) its principal: AT burned, the same CT minted to the
+  // agent's principal, or to the holder itself (a provider or producer).
+  stateful entrypoint bridge_out(holder : address, amount : int, ref : string) =
+    let t = agent_token()
+    require(amount > 0, "BAD_AMOUNT")
+    let to = switch(t.principal_of(holder))
+      None => holder
+      Some(p) => p
+    t.burn(holder, amount, ref)
+    if(to != holder) put(state{ bridged[to] = max(0, bridged(to) - amount) })
+    put(state{ bridged_out @ b = b + amount, total_minted @ m = m + amount })
+    state.token.mint_energy(to, amount, String.concats(["bridge|", ref]))
+    Chain.event(BridgedOut(holder, to, amount))
+
+  // -- Replacing the contract (admin, before it is sealed) ----------------------------
+
+  // A principal's ceiling and what it has bridged in, from the replaced contract.
+  stateful entrypoint import_principal(p : address, c : int, b : int) =
+    importing()
+    put(state{ ceilings[p] = c, bridged[p] = b })
+
+  stateful entrypoint import_bridge_totals(bin : int, bout : int) =
+    importing()
+    put(state{ bridged_in = bin, bridged_out = bout })
+
+  // A registered producer's first hour here: its earlier hours were counted by
+  // the contract this one replaces.
+  stateful entrypoint import_from_hour(p : address, hour : int) =
+    importing()
+    require(Map.member(p, state.producers), "UNKNOWN_PRODUCER")
+    put(state{ from_hour[p] = hour })
+
+  // A consumer with the debt it owed the replaced contract, unchanged.
+  stateful entrypoint import_consumer(a : address, producer : address, meter : address, debt : int, debt_cycle : int,
+                                      active : bool, is_household : bool) =
+    importing()
+    require(Map.member(producer, state.producers), "UNKNOWN_PRODUCER")
+    require(debt >= 0 && debt_cycle >= 0, "BAD_AMOUNT")
+    put(state{ consumers[a] = { producer = producer, meter = meter, debt = debt, debt_cycle = debt_cycle, active = active },
+               households[a] = is_household })
+    Chain.event(Imported(a, debt))
+
+  // A credit line with what is drawn on it, from the replaced contract.
+  stateful entrypoint import_line(a : address, kind : string, limit : int, drawn : int) =
+    importing()
+    require(limit >= 0 && drawn >= 0, "BAD_AMOUNT")
+    put(state{ lines[a] = { kind = kind, limit = limit, drawn = drawn } })
+
+  // The replaced contract's totals, so the token's supply still equals minted - settled.
+  stateful entrypoint import_totals(minted : int, settled : int) =
+    importing()
+    require(minted >= settled && settled >= 0, "BAD_AMOUNT")
+    put(state{ total_minted = minted, total_settled = settled })
+
+  stateful entrypoint seal() =
+    only(state.admin)
+    put(state{ sealed = true })
+    Chain.event(Sealed)
+
+  stateful entrypoint set_attesters(attesters : list(address)) =
+    only(state.admin)
+    put(state{ attesters = attesters })
+
+  // -- Meter readings (attesters) ---------------------------------------------------
+
+  stateful entrypoint report_production(p : address, hour : int, amount : int, sig : signature) =
+    attester_only()
+    require(amount >= 0, "BAD_AMOUNT")
+    let pr = switch(Map.lookup(p, state.producers))
+      None => abort("UNKNOWN_PRODUCER")
+      Some(x) => x
+    require(pr.active, "PRODUCER_INACTIVE")
+    require(hour >= from_hour(p), "BEFORE_MIGRATION")
+    seal_on_use()
+    require(!Map.member((p, hour), state.produced), "ALREADY_REPORTED")
+    require(amount =< pr.capacity_w * 1000, "OVER_CAPACITY")      // W for an hour = W × 1000 µkWh
+    require(signed(pr.meter, "production", p, hour, amount, sig), "BAD_METER_SIGNATURE")
+    put(state{ produced[(p, hour)] = amount })
+    Chain.event(Produced(p, hour, amount))
+
+  // The consumer's use in that hour, matched with its producer's output. The
+  // matched part is created as AVER for the producer and owed by the consumer.
+  stateful entrypoint report_consumption(c : address, hour : int, amount : int, sig : signature) =
+    attester_only()
+    require(amount >= 0, "BAD_AMOUNT")
+    let k = switch(Map.lookup(c, state.consumers))
+      None => abort("UNKNOWN_CONSUMER")
+      Some(x) => x
+    require(k.active, "CONSUMER_INACTIVE")
+    seal_on_use()
+    require(!Map.member((c, hour), state.delivered), "ALREADY_REPORTED")
+    require(Map.member((k.producer, hour), state.produced), "NO_PRODUCTION_REPORTED")
+    require(household(c) || !overdue(k, cycle_of(hour)), "UNSETTLED_DEBT")      // a household is never refused (C8)
+    require(signed(k.meter, "consumption", c, hour, amount, sig), "BAD_METER_SIGNATURE")
+    let free = produced(k.producer, hour) - allocated(k.producer, hour)
+    let m = min(amount, free)
+    put(state{ delivered[(c, hour)] = true })
+    if(m > 0)
+      put(state{ allocated[(k.producer, hour)] = allocated(k.producer, hour) + m,
+                 consumers[c] = k{ debt = k.debt + m, debt_cycle = if(k.debt == 0) cycle_of(hour) else k.debt_cycle },
+                 total_minted @ t = t + m })
+      state.token.mint_energy(k.producer, m, String.concats(["energy|", Int.to_str(hour)]))
+    Chain.event(Delivered(c, hour, m))
+
+  // -- Settlement (the consumer itself) ------------------------------------------------
+
+  // The consumer pays back energy it received: that much of its AVER is
+  // destroyed. Its own transaction (AverToken checks the signer, R7).
+  stateful entrypoint settle(amount : int, ref : string) =
+    let c = Call.caller
+    let k = switch(Map.lookup(c, state.consumers))
+      None => abort("NOT_A_CONSUMER")
+      Some(x) => x
+    require(amount > 0 && amount =< k.debt, "OVER_DEBT")
+    seal_on_use()
+    put(state{ consumers[c] = k{ debt = k.debt - amount }, total_settled @ t = t + amount })
+    state.token.settle_burn(c, amount, ref)
+    Chain.event(Settled(c, amount))
+
+  // -- Helpers ---------------------------------------------------------------------------
+
+  function overdue(k : consumer, now_cycle : int) : bool = k.debt > 0 && now_cycle > k.debt_cycle
+  function now_cycle() : int = cycle_of(Chain.timestamp / 3600000)
+
+  function signed(meter : address, kind : string, a : address, hour : int, amount : int, sig : signature) : bool =
+    Crypto.verify_sig(String.blake2b(reading_text(kind, a, hour, amount)), meter, sig)
+
+  function importing() =
+    only(state.admin)
+    require(!state.sealed, "SEALED")
+
+  stateful function seal_on_use() =
+    if(!state.sealed) put(state{ sealed = true })
+
+  function attester_only() = require(List.contains(Call.caller, state.attesters), "FORBIDDEN")
+  function only(who : address) = require(Call.caller == who, "FORBIDDEN")
+  function admin_or_operator() = require(Call.caller == state.admin || state.operator == Some(Call.caller), "FORBIDDEN")
+  function min(a : int, b : int) : int = if(a < b) a else b
+  function max(a : int, b : int) : int = if(a > b) a else b
+  function agent_token() : At =
+    switch(state.at)
+      None => abort("NO_AGENT_RING")
+      Some(t) => t

@@ -1,0 +1,81 @@
+// The authorization contract of a company's (or person's) account: a
+// generalized account controlled by the company's own Ethereum wallet, the
+// one proven in Averato Payments. Averato never holds the key (R7;
+// docs/AVERATO_LEDGER_SPEC.md §6.2).
+//
+// The wallet signs, with EIP-191 personal_sign, the text
+//     "Averato AVER\nTransaction: <tx hash, hex>\nNetwork: aver"
+// The contract rebuilds that message from the transaction's hash, hashes it
+// the way personal_sign does, and checks the signature against the stored
+// address. A nonce that only goes up stops a signed transaction from being
+// replayed.
+//
+// Proven in L1 (22 Nov 2026) with ethers' signMessage, which is MetaMask's
+// personal_sign: the text matches, and the signature is accepted as the
+// wallet gives it (r s v), reordered here for FATE (v r s).
+@compiler >= 8
+
+include "String.aes"
+
+contract CompanyAuth =
+
+  record state = { eth : bytes(20), nonce : int, admin : address }
+
+  datatype event = KeyChanged(address) | Recovered(address)
+
+  // admin: the Averato admin multisig, which may only recover a lost key.
+  entrypoint init(eth : bytes(20), admin : address) : state =
+    { eth = eth, nonce = 1, admin = admin }
+
+  entrypoint eth_address() : bytes(20) = state.eth
+  entrypoint next_nonce() : int = state.nonce
+
+  // The exact text the wallet signs for a transaction hash: the portal asks
+  // the contract rather than building it itself.
+  entrypoint message_for(h : hash) : string = message(h)
+
+  // Called by the node for every meta-transaction of this account.
+  stateful entrypoint authorize(n : int, sig : bytes(65)) : bool =
+    require(n == state.nonce, "BAD_NONCE")
+    switch(Auth.tx_hash)
+      None => abort("NO_TX_HASH")
+      Some(h) =>
+        put(state{ nonce = n + 1 })
+        Crypto.ecverify_secp256k1(personal_sign_hash(message(h)), state.eth, v_first(sig))
+
+  // A new wallet, set by the account itself (a transaction signed with the
+  // old key).
+  stateful entrypoint change_key(new_eth : bytes(20)) =
+    require(Call.caller == Contract.address || Call.caller == Call.origin, "FORBIDDEN")
+    put(state{ eth = new_eth })
+    Chain.event(KeyChanged(Call.caller))
+
+  // A lost key: after Averato Payments has confirmed the new wallet and the
+  // cooling-off has passed, the admin multisig sets it (audited off-chain).
+  stateful entrypoint recover(new_eth : bytes(20)) =
+    require(Call.caller == state.admin, "FORBIDDEN")
+    put(state{ eth = new_eth })
+    Chain.event(Recovered(Call.caller))
+
+  // -- The signed message -------------------------------------------------------
+
+  function message(h : hash) : string =
+    String.concat("Averato AVER\nTransaction: ",
+      String.concat(hex(h), "\nNetwork: aver"))
+
+  // keccak256("\x19Ethereum Signed Message:\n" ++ length ++ message), as
+  // personal_sign does (EIP-191 version 0x45).
+  function personal_sign_hash(msg : string) : hash =
+    let prefix = String.concat("\x19Ethereum Signed Message:\n", Int.to_str(String.length(msg)))
+    Crypto.sha3(String.concat(prefix, msg))   // Sophia's sha3 is Keccak-256, as Ethereum's
+
+  // A wallet (MetaMask, personal_sign) gives r(32) s(32) v(1); FATE's
+  // ecverify_secp256k1 takes v(1) r(32) s(32) (found in L1, 22 Nov 2026).
+  // v stays 27/28, as the wallet gives it.
+  function v_first(sig : bytes(65)) : bytes(65) =
+    let (rs, v) = Bytes.split(sig) : bytes(64) * bytes(1)
+    Bytes.concat(v, rs)
+
+  // The hash in lower-case hex, without a prefix.
+  function hex(h : hash) : string =
+    String.to_lower(Bytes.to_str(h))

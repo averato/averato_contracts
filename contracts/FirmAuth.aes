@@ -1,0 +1,65 @@
+// The authorization contract of a company's account (owner, 20 Dec 2026; replaces CompanyAuth for new companies):
+// the company's members' own Ethereum wallets, of which `threshold' must sign each transaction (2 of 3 for a firm
+// that wants it; 1 of 1 is CompanyAuth's single wallet). Each member signs, with EIP-191 personal_sign, exactly the
+// text a person signs: "Averato AVER\nTransaction: <tx hash, hex>\nNetwork: aver". A lost phone is recovered by the
+// other members: a set_keys transaction of the account, signed by `threshold' of them. Averato has no power over it.
+// Only the account itself (taken when it is created) may change its keys (CompanyAuth's change_key accepted any
+// direct caller; found 20 Dec 2026).
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+contract FirmAuth =
+
+  record state = { keys : list(bytes(20)), threshold : int, nonce : int, owner : address }
+
+  datatype event = KeysSet(int, int)
+
+  entrypoint init(keys : list(bytes(20)), threshold : int) : state =
+    check(keys, threshold)
+    { keys = keys, threshold = threshold, nonce = 1, owner = Call.origin }
+
+  entrypoint keys() : list(bytes(20)) = state.keys
+  entrypoint threshold() : int = state.threshold
+  entrypoint next_nonce() : int = state.nonce
+  entrypoint owner() : address = state.owner
+  entrypoint message_for(h : hash) : string = message(h)
+
+  // Called by the node for every meta-transaction of this account: enough distinct members signed this text.
+  stateful entrypoint authorize(n : int, sigs : list(bytes(65))) : bool =
+    require(n == state.nonce, "BAD_NONCE")
+    switch(Auth.tx_hash)
+      None => abort("NO_TX_HASH")
+      Some(h) =>
+        put(state{ nonce = n + 1 })
+        let d = personal_sign_hash(message(h))
+        let signed = List.filter((k) => List.any((s) => Crypto.ecverify_secp256k1(d, k, v_first(s)), sigs), state.keys)
+        List.length(signed) >= state.threshold
+
+  // The account's own transaction (so `threshold' members signed it): new members' wallets and threshold.
+  stateful entrypoint set_keys(keys : list(bytes(20)), threshold : int) =
+    require(Call.caller == state.owner, "FORBIDDEN")
+    check(keys, threshold)
+    put(state{ keys = keys, threshold = threshold })
+    Chain.event(KeysSet(List.length(keys), threshold))
+
+  function check(keys : list(bytes(20)), threshold : int) =
+    let n = List.length(keys)
+    require(n >= 1 && n =< 7, "BAD_KEYS")
+    require(List.length(unique(keys)) == n, "DUPLICATE_KEY")
+    require(threshold >= 1 && threshold =< n, "BAD_THRESHOLD")
+
+  function message(h : hash) : string =
+    String.concat("Averato AVER\nTransaction: ", String.concat(String.to_lower(Bytes.to_str(h)), "\nNetwork: aver"))
+
+  function personal_sign_hash(msg : string) : hash =
+    let prefix = String.concat("\x19Ethereum Signed Message:\n", Int.to_str(String.length(msg)))
+    Crypto.sha3(String.concat(prefix, msg))
+
+  function v_first(sig : bytes(65)) : bytes(65) =
+    let (rs, v) = Bytes.split(sig) : bytes(64) * bytes(1)
+    Bytes.concat(v, rs)
+
+  function unique(xs : list(bytes(20))) : list(bytes(20)) =
+    List.foldl((acc, x) => if(List.contains(x, acc)) acc else x :: acc, [], xs)

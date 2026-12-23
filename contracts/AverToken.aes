@@ -1,0 +1,320 @@
+// AVER: the Averato token. Internal to the Averato ecosystem; never money,
+// never sold, never exchanged (docs/AVERATO_LEDGER_SPEC.md §2, §5.2).
+//
+// 1 AVER = 1 kWh of electricity delivered to and used inside the ecosystem
+// (spec §5.3, v0.6). Payments inside the ecosystem are in AVER only.
+//
+// - Only allowlisted accounts hold, send or receive AVER (R3); the registrar
+//   (Averato Ledger) keeps the allowlist.
+// - AVER is created only by the minter, which is the EnergyMint contract:
+//   for metered energy a licensed producer delivered to a consumer inside
+//   the ecosystem, to that producer (R4).
+// - AVER is destroyed only when a consumer settles the energy it received,
+//   from its own account and signed by it (`settle_burn'). Nobody else can
+//   burn, so the supply always equals delivered minus settled energy.
+// - Holders spend their own AVER: there is no approve / allowance /
+//   transfer_from, no bridge, nothing payable (R2).
+// - Limited accounts (agents, machines, services): their owner (a company's
+//   account, or Averato's admin) sets limits per transfer, per day and per
+//   30-day period; nothing moves until limits are set, and above them the
+//   owner itself has to pay. The token sees every amount, so the limits live
+//   here rather than in an account's authorization contract, which only sees
+//   which contract is called (L1, 22 Nov 2026).
+// - `ref' is the Ledger's entry id, written into every event so the chain
+//   and the Ledger's journal can be matched; the Ledger guarantees
+//   idempotency, the contract stores no refs.
+@compiler >= 8
+
+// The escrow for selling AVER back to a producer (spec §7a, D18).
+contract interface AverEscrow =
+  entrypoint received : (address, address, int, string) => unit
+
+// A contract that takes AVER in a call (MarketEscrow): told who paid how much, for what.
+contract interface AverReceiver =
+  entrypoint on_receive : (address, int, string) => unit
+
+contract AverToken =
+
+  record meta_info = { name : string, symbol : string, decimals : int }
+
+  record limits = { owner : address, per_tx : int, per_day : int, per_period : int }
+  record spent  = { day : int, day_amount : int, period : int, period_amount : int }
+  // A holder's standing instruction to settle its electricity bills (P-2): at most max_per_period in each 30-day
+  // period, burned through EnergyMint without the holder signing that transaction. Set and withdrawn only by the holder.
+  record autosettle = { max_per_period : int, period : int, spent : int }
+
+  record state =
+    { balances     : map(address, int),
+      allowed      : map(address, bool),
+      limits       : map(address, limits),
+      spent        : map(address, spent),
+      total_supply : int,
+      paused       : bool,
+      admin        : address,
+      minter       : address,
+      registrar    : address,
+      escrow       : option(AverEscrow),
+      autosettle   : map(address, autosettle),
+      sealed       : bool }                      // a replacement's imports end at its first use
+
+  datatype event =
+      Transfer(address, address, int, string)
+    | Mint(address, int, string)
+    | Burn(address, int, string)
+    | Allowed(address)
+    | Disallowed(address)
+    | Paused
+    | Unpaused
+    | RoleSet(address, string)
+    | Linked(address, address)
+    | LimitsSet(address, int, int)
+    | AutosettleSet(address, int)
+    | Imported(address, int)
+    | Sealed
+
+  entrypoint init(admin : address, minter : address, registrar : address) : state =
+    { balances = {}, allowed = {}, limits = {}, spent = {}, total_supply = 0, paused = false,
+      admin = admin, minter = minter, registrar = registrar, escrow = None, autosettle = {}, sealed = false }
+
+  // -- Reading -----------------------------------------------------------
+
+  entrypoint autosettle_of(a : address) : option(autosettle) = Map.lookup(a, state.autosettle)
+  // What may still be settled for `a' without its signature in this 30-day period (0: no instruction).
+  entrypoint autosettle_room(a : address) : int =
+    switch(Map.lookup(a, state.autosettle))
+      None => 0
+      Some(m) => if(m.period == period_now()) m.max_per_period - m.spent else m.max_per_period
+
+  // The holder's own transaction: settle my electricity bills up to max_per_period per 30 days (0 withdraws it).
+  stateful entrypoint set_autosettle(max_per_period : int) =
+    require(max_per_period >= 0, "BAD_AMOUNT")
+    let a = Call.caller
+    require(allowed(a), "NOT_ALLOWED")
+    if(max_per_period == 0) put(state{ autosettle = Map.delete(a, state.autosettle) })
+    else
+      let m0 = Map.lookup_default(a, state.autosettle, { max_per_period = 0, period = period_now(), spent = 0 })
+      put(state{ autosettle[a] = m0{ max_per_period = max_per_period } })
+    Chain.event(AutosettleSet(a, max_per_period))
+
+  entrypoint meta_info() : meta_info = { name = "AVER", symbol = "AVER", decimals = 6 }
+  entrypoint total_supply() : int = state.total_supply
+  entrypoint balance(a : address) : int = Map.lookup_default(a, state.balances, 0)
+  entrypoint allowed(a : address) : bool = Map.lookup_default(a, state.allowed, false)
+  entrypoint paused() : bool = state.paused
+  entrypoint roles() : address * address * address = (state.admin, state.minter, state.registrar)
+
+  // -- Replacing an earlier AverToken (admin, once, before its first use) ---------------------
+
+  entrypoint sealed() : bool = state.sealed
+
+  stateful entrypoint import_account(a : address, balance : int, is_allowed : bool) =
+    importing()
+    require(balance >= 0, "BAD_AMOUNT")
+    require(!Map.member(a, state.balances), "ALREADY_IMPORTED")
+    put(state{ balances[a] = balance, allowed[a] = is_allowed, total_supply @ t = t + balance })
+    Chain.event(Imported(a, balance))
+
+  stateful entrypoint import_limits(a : address, owner : address, per_tx : int, per_day : int, per_period : int) =
+    importing()
+    put(state{ limits[a] = { owner = owner, per_tx = per_tx, per_day = per_day, per_period = per_period } })
+
+  stateful entrypoint import_spent(a : address, day : int, day_amount : int, period : int, period_amount : int) =
+    importing()
+    put(state{ spent[a] = { day = day, day_amount = day_amount, period = period, period_amount = period_amount } })
+
+  stateful entrypoint seal() =
+    only(state.admin)
+    put(state{ sealed = true })
+    Chain.event(Sealed)
+
+  // -- The allowlist (registrar) ------------------------------------------
+
+  stateful entrypoint allow(a : address) =
+    only(state.registrar)
+    put(state{ allowed[a] = true })
+    Chain.event(Allowed(a))
+
+  // A disallowed account keeps its balance but can neither send nor receive.
+  stateful entrypoint disallow(a : address) =
+    only(state.registrar)
+    put(state{ allowed[a] = false })
+    Chain.event(Disallowed(a))
+
+  // -- Limited accounts --------------------------------------------------------
+
+  entrypoint limits_of(a : address) : option(limits) = Map.lookup(a, state.limits)
+  entrypoint spent_of(a : address) : option(spent) = Map.lookup(a, state.spent)
+
+  // The registrar links an agent (machine, service) to its owner; until the
+  // owner sets limits, the account can send nothing.
+  stateful entrypoint link(a : address, owner : address) =
+    only(state.registrar)
+    put(state{ limits[a] = { owner = owner, per_tx = 0, per_day = 0, per_period = 0 } })
+    Chain.event(Linked(a, owner))
+
+  // The owner sets the limits (its mandate), in µAVER.
+  stateful entrypoint set_limits(a : address, per_tx : int, per_day : int, per_period : int) =
+    switch(Map.lookup(a, state.limits))
+      None => abort("NOT_LINKED")
+      Some(l) =>
+        require(Call.caller == l.owner, "FORBIDDEN")
+        require(per_tx >= 0 && per_day >= per_tx && per_period >= per_day, "BAD_LIMITS")
+        put(state{ limits[a] = l{ per_tx = per_tx, per_day = per_day, per_period = per_period } })
+        Chain.event(LimitsSet(a, per_tx, per_day))
+
+  // -- Creating and destroying AVER (the EnergyMint contract) -----------------
+
+  // New AVER for energy delivered and used inside the ecosystem, to the
+  // producer that delivered it. EnergyMint has checked the meters.
+  stateful entrypoint mint_energy(producer : address, amount : int, ref : string) =
+    only(state.minter)
+    not_paused()
+    positive(amount)
+    seal_on_use()
+    require(allowed(producer), "RECIPIENT_NOT_ALLOWED")
+    put(state{ balances[producer = 0] @ b = b + amount })
+    put(state{ total_supply @ t = t + amount })
+    Chain.event(Mint(producer, amount, ref))
+
+  // A consumer settles energy it received: its own AVER is destroyed. Only
+  // through EnergyMint, which lowers the consumer's debt by the same amount,
+  // and only in a transaction the consumer signed itself (R7), or within the
+  // consumer's own standing instruction (set_autosettle). Allowed while
+  // paused: settling only ever lowers the supply.
+  stateful entrypoint settle_burn(consumer : address, amount : int, ref : string) =
+    only(state.minter)
+    positive(amount)
+    seal_on_use()
+    if(consumer != Call.origin)
+      require(autosettle_room(consumer) >= amount, "NOT_SIGNED_BY_HOLDER")
+      switch(Map.lookup(consumer, state.autosettle))
+        Some(m) =>
+          let used = if(m.period == period_now()) m.spent else 0
+          put(state{ autosettle[consumer] = m{ period = period_now(), spent = used + amount } })
+    require(allowed(consumer), "NOT_ALLOWED")
+    let b = balance(consumer)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(consumer, amount)
+    put(state{ balances[consumer] = b - amount })
+    put(state{ total_supply @ t = t - amount })
+    Chain.event(Burn(consumer, amount, ref))
+
+  // -- Selling back to a producer (spec §7a, D18) ---------------------------------
+
+  entrypoint escrow() : option(AverEscrow) = state.escrow
+
+  stateful entrypoint set_escrow(e : AverEscrow) =
+    only(state.admin)
+    put(state{ escrow = Some(e) })
+    Chain.event(RoleSet(e.address, "escrow"))
+
+  // In one transaction the seller signs: its AVER goes into the escrow and
+  // the sale is registered there (seller, producer, amount, the order).
+  // Nothing else moves a holder's AVER into the escrow (R7).
+  stateful entrypoint deposit_escrow(producer : address, amount : int, ref : string) =
+    not_paused()
+    positive(amount)
+    let e = switch(state.escrow)
+      None => abort("NO_ESCROW")
+      Some(x) => x
+    let from = Call.caller
+    require(allowed(from), "SENDER_NOT_ALLOWED")
+    require(allowed(producer), "RECIPIENT_NOT_ALLOWED")
+    require(from != producer, "SAME_ACCOUNT")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ balances[e.address = 0] @ c = c + amount })
+    Chain.event(Transfer(from, e.address, amount, ref))
+    e.received(from, producer, amount, ref)
+
+  // -- Paying into a contract (the marketplace's escrow) ----------------------------
+  // In one transaction the payer signs: its AVER goes to the contract, and the
+  // contract is told (who, how much, for what). No admin is involved: any allowed
+  // contract that implements on_receive; it may refuse (and then nothing moves).
+  stateful entrypoint transfer_call(c : AverReceiver, amount : int, ref : string) =
+    not_paused()
+    positive(amount)
+    seal_on_use()
+    let from = Call.caller
+    let to = c.address
+    require(allowed(from), "SENDER_NOT_ALLOWED")
+    require(allowed(to), "RECIPIENT_NOT_ALLOWED")
+    require(from != to, "SAME_ACCOUNT")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ balances[to = 0] @ x = x + amount })
+    Chain.event(Transfer(from, to, amount, ref))
+    c.on_receive(from, amount, ref)
+
+  // -- Transfers -----------------------------------------------------------------
+
+  stateful entrypoint transfer(to : address, amount : int, ref : string) =
+    not_paused()
+    positive(amount)
+    seal_on_use()
+    let from = Call.caller
+    require(allowed(from), "SENDER_NOT_ALLOWED")
+    require(allowed(to), "RECIPIENT_NOT_ALLOWED")
+    require(from != to, "SAME_ACCOUNT")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ balances[to = 0] @ c = c + amount })
+    Chain.event(Transfer(from, to, amount, ref))
+
+  // -- Administration (admin: the 2-of-3 multisig account) -------------------
+
+  stateful entrypoint pause() =
+    only(state.admin)
+    put(state{ paused = true })
+    Chain.event(Paused)
+
+  stateful entrypoint unpause() =
+    only(state.admin)
+    put(state{ paused = false })
+    Chain.event(Unpaused)
+
+  stateful entrypoint set_role(role : string, a : address) =
+    only(state.admin)
+    if(role == "admin")
+      put(state{ admin = a })
+    elif(role == "minter")
+      put(state{ minter = a })
+    elif(role == "registrar")
+      put(state{ registrar = a })
+    else
+      abort("UNKNOWN_ROLE")
+    Chain.event(RoleSet(a, role))
+
+  // -- Helpers ---------------------------------------------------------------
+
+  // A limited account's spending against its limits: per transfer, per UTC
+  // day and per 30-day period (Sophia has no calendar), counted by block time.
+  stateful function count_limited(a : address, amount : int) =
+    switch(Map.lookup(a, state.limits))
+      None => ()
+      Some(l) =>
+        let day = Chain.timestamp / 86400000
+        let period = day / 30
+        let s0 = Map.lookup_default(a, state.spent, { day = day, day_amount = 0, period = period, period_amount = 0 })
+        let d = if(s0.day == day) s0.day_amount else 0
+        let p = if(s0.period == period) s0.period_amount else 0
+        require(amount =< l.per_tx, "OVER_LIMIT_PER_TRANSFER")
+        require(d + amount =< l.per_day, "OVER_LIMIT_PER_DAY")
+        require(p + amount =< l.per_period, "OVER_LIMIT_PER_PERIOD")
+        put(state{ spent[a] = { day = day, day_amount = d + amount, period = period, period_amount = p + amount } })
+
+  function period_now() : int = Chain.timestamp / (30 * 86400000)
+  function importing() =
+    only(state.admin)
+    require(!state.sealed, "SEALED")
+  stateful function seal_on_use() =
+    if(!state.sealed) put(state{ sealed = true })
+  function only(who : address) = require(Call.caller == who, "FORBIDDEN")
+  function not_paused() = require(!state.paused, "PAUSED")
+  function positive(amount : int) = require(amount > 0, "AMOUNT_NOT_POSITIVE")

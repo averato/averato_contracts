@@ -1,0 +1,199 @@
+// The AverToken deployed on Averato Chain in L1 (22 Nov 2026), kept as deployed so
+// tools can talk to it (chain/bootstrap.mjs, demo/). Pool minting, no energy
+// backing; replaced by ../AverToken.aes (v0.6) at the redeploy after VClaw.
+// AVER: the Averato token. Internal to the Averato ecosystem; never money,
+// never sold, never exchanged (docs/AVERATO_LEDGER_SPEC.md §2, §5.2).
+//
+// - Only allowlisted accounts hold, send or receive AVER (R3); the registrar
+//   (Averato Ledger) keeps the allowlist.
+// - Only the minter creates AVER, and only into a pool (R4).
+// - Holders spend their own AVER: there is no approve / allowance /
+//   transfer_from, no bridge, nothing payable (R2).
+// - Limited accounts (agents, machines, services): their owner (a company's
+//   account, or Averato's admin) sets limits per transfer, per day and per
+//   30-day period; nothing moves until limits are set, and above them the
+//   owner itself has to pay. The token sees every amount, so the limits live
+//   here rather than in an account's authorization contract, which only sees
+//   which contract is called (L1, 22 Nov 2026).
+// - `ref' is the Ledger's entry id, written into every event so the chain
+//   and the Ledger's journal can be matched; the Ledger guarantees
+//   idempotency, the contract stores no refs.
+@compiler >= 8
+
+contract AverToken =
+
+  record meta_info = { name : string, symbol : string, decimals : int }
+
+  record limits = { owner : address, per_tx : int, per_day : int, per_period : int }
+  record spent  = { day : int, day_amount : int, period : int, period_amount : int }
+
+  record state =
+    { balances     : map(address, int),
+      allowed      : map(address, bool),
+      pools        : map(address, bool),
+      limits       : map(address, limits),
+      spent        : map(address, spent),
+      total_supply : int,
+      paused       : bool,
+      admin        : address,
+      minter       : address,
+      registrar    : address }
+
+  datatype event =
+      Transfer(address, address, int, string)
+    | Mint(address, int, string)
+    | Burn(address, int, string)
+    | Allowed(address)
+    | Disallowed(address)
+    | PoolSet(address, bool)
+    | Paused
+    | Unpaused
+    | RoleSet(address, string)
+    | Linked(address, address)
+    | LimitsSet(address, int, int)
+
+  entrypoint init(admin : address, minter : address, registrar : address) : state =
+    { balances = {}, allowed = {}, pools = {}, limits = {}, spent = {}, total_supply = 0, paused = false,
+      admin = admin, minter = minter, registrar = registrar }
+
+  // -- Reading -----------------------------------------------------------
+
+  entrypoint meta_info() : meta_info = { name = "AVER", symbol = "AVER", decimals = 6 }
+  entrypoint total_supply() : int = state.total_supply
+  entrypoint balance(a : address) : int = Map.lookup_default(a, state.balances, 0)
+  entrypoint allowed(a : address) : bool = Map.lookup_default(a, state.allowed, false)
+  entrypoint is_pool(a : address) : bool = Map.lookup_default(a, state.pools, false)
+  entrypoint paused() : bool = state.paused
+  entrypoint roles() : address * address * address = (state.admin, state.minter, state.registrar)
+
+  // -- The allowlist (registrar) ------------------------------------------
+
+  stateful entrypoint allow(a : address) =
+    only(state.registrar)
+    put(state{ allowed[a] = true })
+    Chain.event(Allowed(a))
+
+  // A disallowed account keeps its balance but can neither send nor receive.
+  stateful entrypoint disallow(a : address) =
+    only(state.registrar)
+    require(!is_pool(a), "POOL")
+    put(state{ allowed[a] = false })
+    Chain.event(Disallowed(a))
+
+  // -- Limited accounts --------------------------------------------------------
+
+  entrypoint limits_of(a : address) : option(limits) = Map.lookup(a, state.limits)
+  entrypoint spent_of(a : address) : option(spent) = Map.lookup(a, state.spent)
+
+  // The registrar links an agent (machine, service) to its owner; until the
+  // owner sets limits, the account can send nothing.
+  stateful entrypoint link(a : address, owner : address) =
+    only(state.registrar)
+    require(!is_pool(a), "POOL")
+    put(state{ limits[a] = { owner = owner, per_tx = 0, per_day = 0, per_period = 0 } })
+    Chain.event(Linked(a, owner))
+
+  // The owner sets the limits (its mandate), in µAVER.
+  stateful entrypoint set_limits(a : address, per_tx : int, per_day : int, per_period : int) =
+    switch(Map.lookup(a, state.limits))
+      None => abort("NOT_LINKED")
+      Some(l) =>
+        require(Call.caller == l.owner, "FORBIDDEN")
+        require(per_tx >= 0 && per_day >= per_tx && per_period >= per_day, "BAD_LIMITS")
+        put(state{ limits[a] = l{ per_tx = per_tx, per_day = per_day, per_period = per_period } })
+        Chain.event(LimitsSet(a, per_tx, per_day))
+
+  // -- Pools (admin) -------------------------------------------------------
+
+  // A pool is a system account of the Ledger (rewards, AI work, fees,
+  // grants); the only place new AVER can be minted into.
+  stateful entrypoint set_pool(a : address, on : bool) =
+    only(state.admin)
+    put(state{ pools[a] = on })
+    if(on)
+      put(state{ allowed[a] = true })
+    Chain.event(PoolSet(a, on))
+
+  // -- Minting, transfers, burning -----------------------------------------
+
+  stateful entrypoint mint(pool : address, amount : int, ref : string) =
+    only(state.minter)
+    not_paused()
+    positive(amount)
+    require(is_pool(pool), "NOT_A_POOL")
+    put(state{ balances[pool = 0] @ b = b + amount })
+    put(state{ total_supply @ t = t + amount })
+    Chain.event(Mint(pool, amount, ref))
+
+  stateful entrypoint transfer(to : address, amount : int, ref : string) =
+    not_paused()
+    positive(amount)
+    let from = Call.caller
+    require(allowed(from), "SENDER_NOT_ALLOWED")
+    require(allowed(to), "RECIPIENT_NOT_ALLOWED")
+    require(from != to, "SAME_ACCOUNT")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ balances[to = 0] @ c = c + amount })
+    Chain.event(Transfer(from, to, amount, ref))
+
+  // A holder burns its own AVER. While paused, only pools may burn (§5.2).
+  stateful entrypoint burn(amount : int, ref : string) =
+    positive(amount)
+    let from = Call.caller
+    require(!state.paused || is_pool(from), "PAUSED")
+    require(allowed(from), "NOT_ALLOWED")
+    let b = balance(from)
+    require(b >= amount, "INSUFFICIENT_BALANCE")
+    count_limited(from, amount)
+    put(state{ balances[from] = b - amount })
+    put(state{ total_supply @ t = t - amount })
+    Chain.event(Burn(from, amount, ref))
+
+  // -- Administration (admin: the 2-of-3 multisig account) -------------------
+
+  stateful entrypoint pause() =
+    only(state.admin)
+    put(state{ paused = true })
+    Chain.event(Paused)
+
+  stateful entrypoint unpause() =
+    only(state.admin)
+    put(state{ paused = false })
+    Chain.event(Unpaused)
+
+  stateful entrypoint set_role(role : string, a : address) =
+    only(state.admin)
+    if(role == "admin")
+      put(state{ admin = a })
+    elif(role == "minter")
+      put(state{ minter = a })
+    elif(role == "registrar")
+      put(state{ registrar = a })
+    else
+      abort("UNKNOWN_ROLE")
+    Chain.event(RoleSet(a, role))
+
+  // -- Helpers ---------------------------------------------------------------
+
+  // A limited account's spending against its limits: per transfer, per UTC
+  // day and per 30-day period (Sophia has no calendar), counted by block time.
+  stateful function count_limited(a : address, amount : int) =
+    switch(Map.lookup(a, state.limits))
+      None => ()
+      Some(l) =>
+        let day = Chain.timestamp / 86400000
+        let period = day / 30
+        let s0 = Map.lookup_default(a, state.spent, { day = day, day_amount = 0, period = period, period_amount = 0 })
+        let d = if(s0.day == day) s0.day_amount else 0
+        let p = if(s0.period == period) s0.period_amount else 0
+        require(amount =< l.per_tx, "OVER_LIMIT_PER_TRANSFER")
+        require(d + amount =< l.per_day, "OVER_LIMIT_PER_DAY")
+        require(p + amount =< l.per_period, "OVER_LIMIT_PER_PERIOD")
+        put(state{ spent[a] = { day = day, day_amount = d + amount, period = period, period_amount = p + amount } })
+
+  function only(who : address) = require(Call.caller == who, "FORBIDDEN")
+  function not_paused() = require(!state.paused, "PAUSED")
+  function positive(amount : int) = require(amount > 0, "AMOUNT_NOT_POSITIVE")

@@ -1,0 +1,115 @@
+// OfflinePurse: paying while the Ledger is down (averato_payment_rings docs/OFFLINE_PAYMENTS.md v0.2; findings F-28,
+// F-30). NO ADMIN, no fee, no interest.
+//   - Online, a person or company opens its purse naming the wallet that signs its notes (its own transaction), and
+//     sets AVER aside in it with AverToken.transfer_call. The AVER stays the owner's; it is only set aside.
+//   - Offline, the owner's phone signs a payment note with that wallet (personal_sign) and hands it to the payee as a
+//     QR code: note_text(owner, device, seq, payee, amount, issued_at).
+//   - Back online, anyone submits the note: the purse checks the signature, that this (owner, device, seq) was never
+//     redeemed, and that the purse covers it, and pays the payee at once. Notes redeem in any order; each pays once.
+//     issued_at is only for people to read: nothing here relies on it.
+//   - The owner takes the purse back after a notice period (fixed at deployment, e.g. 3 days), so notes already handed
+//     over can still be redeemed.
+@compiler >= 8
+
+include "String.aes"
+
+contract interface Token =
+  entrypoint transfer : (address, int, string) => unit
+
+contract OfflinePurse =
+
+  record purse = { eth : bytes(20), balance : int, release_at : int, release_amount : int }
+  record state = { token : Token, network_id : string, notice_ms : int, purses : map(address, purse),
+                   redeemed : map(string, bool), held : int }
+
+  datatype event =
+      Opened(address)
+    | Funded(address, int)
+    | Redeemed(address, address, int)          // owner, payee, amount
+    | ReleaseRequested(address, int)
+    | Released(address, int)
+
+  entrypoint init(token : Token, network_id : string, notice_ms : int) : state =
+    require(notice_ms > 0, "BAD_NOTICE")
+    { token = token, network_id = network_id, notice_ms = notice_ms, purses = {}, redeemed = {}, held = 0 }
+
+  entrypoint purse(owner : address) : option(purse) = Map.lookup(owner, state.purses)
+  entrypoint held() : int = state.held
+  entrypoint notice_ms() : int = state.notice_ms
+  entrypoint is_redeemed(owner : address, device : string, seq : int) : bool =
+    Map.lookup_default(note_key(owner, device, seq), state.redeemed, false)
+
+  // The exact text an owner's wallet signs (personal_sign) for one payment note.
+  entrypoint note_text(owner : address, device : string, seq : int, payee : address, amount : int, issued_at : int) : string =
+    String.concats(["AVER offline|", Address.to_str(Contract.address), "|", Address.to_str(owner), "|", device, "|",
+                    Int.to_str(seq), "|", Address.to_str(payee), "|", Int.to_str(amount), "|", Int.to_str(issued_at), "|",
+                    state.network_id])
+
+  // The owner opens (or re-points) its purse to the wallet that signs its notes.
+  stateful entrypoint open(eth : bytes(20)) =
+    let p = Map.lookup_default(Call.caller, state.purses, { eth = eth, balance = 0, release_at = 0, release_amount = 0 })
+    put(state{ purses[Call.caller] = p{ eth = eth } })
+    Chain.event(Opened(Call.caller))
+
+  // Called by AverToken.transfer_call, in the owner's own transaction: AVER set aside.
+  stateful entrypoint on_receive(from : address, amount : int, ref : string) =
+    require(Call.caller == state.token.address, "FORBIDDEN")
+    let p = switch(Map.lookup(from, state.purses))
+      None => abort("NO_PURSE")
+      Some(x) => x
+    require(amount > 0, "BAD_AMOUNT")
+    put(state{ purses[from] = p{ balance = p.balance + amount }, held @ h = h + amount })
+    Chain.event(Funded(from, amount))
+
+  // Anyone, with the note and its signature: the payee is paid from the owner's purse, once.
+  stateful entrypoint redeem(owner : address, device : string, seq : int, payee : address, amount : int, issued_at : int,
+                             sig : bytes(65)) =
+    let p = switch(Map.lookup(owner, state.purses))
+      None => abort("NO_PURSE")
+      Some(x) => x
+    require(amount > 0 && seq >= 1 && String.length(device) > 0 && String.length(device) =< 64, "BAD_NOTE")
+    require(String.contains(device, "|") == None, "BAD_NOTE")
+    let k = note_key(owner, device, seq)
+    require(!Map.member(k, state.redeemed), "ALREADY_REDEEMED")
+    require(Crypto.ecverify_secp256k1(personal_sign_hash(note_text(owner, device, seq, payee, amount, issued_at)), p.eth, v_first(sig)),
+            "BAD_SIGNATURE")
+    require(amount =< p.balance, "PURSE_SHORT")
+    put(state{ purses[owner] = p{ balance = p.balance - amount, release_amount = min(p.release_amount, p.balance - amount) },
+               redeemed[k] = true, held @ h = h - amount })
+    state.token.transfer(payee, amount, String.concat("offline|", k))
+    Chain.event(Redeemed(owner, payee, amount))
+
+  // The owner asks for (part of) its purse back; it can take it after the notice period.
+  stateful entrypoint release_request(amount : int) =
+    let p = switch(Map.lookup(Call.caller, state.purses))
+      None => abort("NO_PURSE")
+      Some(x) => x
+    require(amount > 0 && amount =< p.balance, "BAD_AMOUNT")
+    put(state{ purses[Call.caller] = p{ release_at = Chain.timestamp + state.notice_ms, release_amount = amount } })
+    Chain.event(ReleaseRequested(Call.caller, amount))
+
+  stateful entrypoint release() =
+    let p = switch(Map.lookup(Call.caller, state.purses))
+      None => abort("NO_PURSE")
+      Some(x) => x
+    require(p.release_amount > 0 && p.release_at > 0, "NOTHING_REQUESTED")
+    require(Chain.timestamp >= p.release_at, "NOT_YET")
+    let a = min(p.release_amount, p.balance)
+    put(state{ purses[Call.caller] = p{ balance = p.balance - a, release_at = 0, release_amount = 0 }, held @ h = h - a })
+    if(a > 0) state.token.transfer(Call.caller, a, "offline-release")
+    Chain.event(Released(Call.caller, a))
+
+  function note_key(owner : address, device : string, seq : int) : string =
+    String.concats([Address.to_str(owner), "|", device, "|", Int.to_str(seq)])
+
+  function min(a : int, b : int) : int = if(a < b) a else b
+
+  // keccak256("\x19Ethereum Signed Message:\n" ++ length ++ message), as personal_sign does (CompanyAuth).
+  function personal_sign_hash(msg : string) : hash =
+    let prefix = String.concat("\x19Ethereum Signed Message:\n", Int.to_str(String.length(msg)))
+    Crypto.sha3(String.concat(prefix, msg))
+
+  // A wallet gives r(32) s(32) v(1); FATE's ecverify_secp256k1 takes v(1) r(32) s(32).
+  function v_first(sig : bytes(65)) : bytes(65) =
+    let (rs, v) = Bytes.split(sig) : bytes(64) * bytes(1)
+    Bytes.concat(v, rs)

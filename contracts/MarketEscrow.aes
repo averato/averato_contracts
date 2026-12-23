@@ -1,0 +1,170 @@
+// MarketEscrow: the marketplace's escrow (JOINT_PLAN_ADDITION_MARKETPLACE.md §4;
+// the owner's decisions of 1 December 2026). NO ADMIN: only the parties and
+// time decide.
+//   - The buyer opens a deal (its terms), then pays the price in with
+//     AverToken.transfer_call, in its own transaction. The deal is held once the
+//     price has arrived.
+//   - Since MARKET_FORMATS_v0.3 (the owner's decision of 12 December 2026) a
+//     relay is NEVER paid in money: no charge may be proportional to a payment
+//     (Payment Rings FI-12, C-3), so a relay is paid in introductions, agreed
+//     off the chain. `fee` therefore arrives as 0, nothing is bonded and nothing
+//     is paid out of the price. The field and the bond stay here for deals made
+//     under v0.2: a deal with a fee above 0 still needs the seller's bond, which
+//     is due whatever the outcome (E6b), so such a relay gains nothing by siding
+//     with anyone.
+//   - Release (to seller and relay at once) or refund (to the buyer) when enough
+//     parties agree: 2 of 3 (buyer, seller, relay) for a relayed sale, 2 of 2
+//     (buyer, seller) for a direct one.
+//   - The time lock: once it passes with no dispute, anyone may settle it, and
+//     the seller is paid. Only the buyer can open a dispute, before then. A dispute
+//     nobody resolves goes back to the buyer after `dispute_ms` (60 days; E6a).
+//   - Release: the seller gets the price (less a v0.2 fee to the relay, plus its
+//     bond back). Refund: the buyer gets the whole price (a v0.2 fee goes to the
+//     relay from the bond).
+// Each deal (ref) is opened once and ends once.
+@compiler >= 8
+
+include "String.aes"
+
+contract interface Token =
+  entrypoint transfer : (address, int, string) => unit
+
+contract MarketEscrow =
+
+  record deal =
+    { buyer : address, seller : address, relay : option(address), price : int, fee : int, lock_ms : int,
+      paid : bool, bonded : bool, lock_until : int, disputed : bool, dispute_until : int,
+      release_by : map(address, bool), refund_by : map(address, bool), state : string }
+
+  record state = { token : Token, dispute_ms : int, max_lock_ms : int, deals : map(string, deal), held : int }
+
+  datatype event =
+      Opened(address, address, int, string)     // buyer, seller, price, deal
+    | Held(string)
+    | Released(address, int, string)            // seller, amount, deal
+    | Refunded(address, int, string)            // buyer, amount, deal
+    | FeePaid(address, int, string)             // relay, fee, deal
+    | Disputed(string)
+    | Cancelled(string)
+
+  entrypoint init(token : Token, dispute_ms : int, max_lock_ms : int) : state =
+    require(dispute_ms > 0 && max_lock_ms > 0, "BAD_TIMES")
+    { token = token, dispute_ms = dispute_ms, max_lock_ms = max_lock_ms, deals = {}, held = 0 }
+
+  entrypoint deal(ref : string) : option(deal) = Map.lookup(ref, state.deals)
+  entrypoint held() : int = state.held
+
+  // The buyer opens the deal: the terms both signed off-chain (the purchase contract).
+  stateful entrypoint open(ref : string, seller : address, relay : option(address), price : int, fee : int, lock_ms : int) =
+    require(!Map.member(ref, state.deals), "DUPLICATE_DEAL")
+    require(price > 0 && fee >= 0 && fee < price, "BAD_AMOUNTS")
+    require(lock_ms > 0 && lock_ms =< state.max_lock_ms, "BAD_LOCK")
+    let buyer = Call.caller
+    require(buyer != seller, "SAME_ACCOUNT")
+    switch(relay)
+      None => require(fee == 0, "FEE_WITHOUT_RELAY")
+      Some(r) => require(r != seller && r != buyer, "BAD_RELAY")
+    put(state{ deals[ref] = { buyer = buyer, seller = seller, relay = relay, price = price, fee = fee, lock_ms = lock_ms,
+                              paid = false, bonded = relay == None || fee == 0, lock_until = 0, disputed = false, dispute_until = 0,
+                              release_by = {}, refund_by = {}, state = "opened" } })
+    Chain.event(Opened(buyer, seller, price, ref))
+
+  // Called by AverToken.transfer_call, in the payer's own transaction: the price
+  // from the buyer, or the fee's bond from the seller.
+  stateful entrypoint on_receive(from : address, amount : int, ref : string) =
+    require(Call.caller == state.token.address, "FORBIDDEN")
+    let d = get(ref)
+    require(d.state == "opened", "NOT_OPEN")
+    let d2 =
+      if(from == d.buyer && !d.paid)
+        require(amount == d.price, "WRONG_AMOUNT")
+        d{ paid = true }
+      elif(from == d.seller && !d.bonded)
+        require(amount == d.fee, "WRONG_AMOUNT")
+        d{ bonded = true }
+      else
+        abort("UNEXPECTED_PAYMENT")
+    let d3 = if(d2.paid && d2.bonded) d2{ state = "held", lock_until = Chain.timestamp + d2.lock_ms } else d2
+    put(state{ deals[ref] = d3, held @ h = h + amount })
+    if(d3.state == "held") Chain.event(Held(ref))
+
+  // A party's say: "release" or "refund". Its latest say counts.
+  stateful entrypoint approve(ref : string, outcome : string) =
+    let d = held_deal(ref)
+    let me = Call.caller
+    require(is_party(d, me), "NOT_A_PARTY")
+    let d2 =
+      if(outcome == "release") d{ release_by[me] = true, refund_by = Map.delete(me, d.refund_by) }
+      elif(outcome == "refund") d{ refund_by[me] = true, release_by = Map.delete(me, d.release_by) }
+      else abort("BAD_OUTCOME")
+    put(state{ deals[ref] = d2 })
+    if(Map.size(d2.release_by) >= 2) release(ref, d2)
+    elif(Map.size(d2.refund_by) >= 2) refund(ref, d2)
+
+  // Only the buyer, before the time lock.
+  stateful entrypoint dispute(ref : string) =
+    let d = held_deal(ref)
+    require(Call.caller == d.buyer, "NOT_THE_BUYER")
+    require(!d.disputed, "ALREADY_DISPUTED")
+    require(Chain.timestamp =< d.lock_until, "TOO_LATE")
+    put(state{ deals[ref] = d{ disputed = true, dispute_until = Chain.timestamp + state.dispute_ms } })
+    Chain.event(Disputed(ref))
+
+  // Anyone, once time has decided: the seller after the time lock (no dispute);
+  // the buyer when a dispute went unresolved (E6a).
+  stateful entrypoint settle(ref : string) =
+    let d = held_deal(ref)
+    if(!d.disputed && Chain.timestamp > d.lock_until) release(ref, d)
+    elif(d.disputed && Chain.timestamp > d.dispute_until) refund(ref, d)
+    else abort("NOT_YET")
+
+  // A deal never fully paid in (the bond never came, say): the buyer or the
+  // seller ends it; whatever arrived goes back.
+  stateful entrypoint cancel(ref : string) =
+    let d = get(ref)
+    require(d.state == "opened", "NOT_OPEN")
+    require(Call.caller == d.buyer || Call.caller == d.seller, "NOT_A_PARTY")
+    put(state{ deals[ref] = d{ state = "cancelled" } })
+    if(d.paid) pay(d.buyer, d.price, "cancel", ref)
+    if(d.bonded && d.relay != None) pay(d.seller, d.fee, "cancel", ref)
+    Chain.event(Cancelled(ref))
+
+  stateful function release(ref : string, d : deal) =
+    put(state{ deals[ref] = d{ state = "released" } })
+    switch(d.relay)
+      None => pay(d.seller, d.price, "release", ref)
+      Some(r) =>
+        if(d.fee > 0)
+          pay(r, d.fee, "fee", ref)
+          Chain.event(FeePaid(r, d.fee, ref))
+        pay(d.seller, d.price, "release", ref)          // the price less the fee, plus its bond back (= the fee)
+    Chain.event(Released(d.seller, d.price, ref))
+
+  stateful function refund(ref : string, d : deal) =
+    put(state{ deals[ref] = d{ state = "refunded" } })
+    pay(d.buyer, d.price, "refund", ref)
+    switch(d.relay)
+      None => ()
+      Some(r) =>
+        if(d.fee > 0)
+          pay(r, d.fee, "fee", ref)                                    // from the seller's bond
+          Chain.event(FeePaid(r, d.fee, ref))
+    Chain.event(Refunded(d.buyer, d.price, ref))
+
+  stateful function pay(to : address, amount : int, why : string, ref : string) =
+    if(amount > 0)
+      put(state{ held @ h = h - amount })
+      state.token.transfer(to, amount, String.concat(String.concat(why, "|"), ref))
+
+  function is_party(d : deal, a : address) : bool =
+    a == d.buyer || a == d.seller || d.relay == Some(a)
+
+  function get(ref : string) : deal =
+    switch(Map.lookup(ref, state.deals))
+      None => abort("UNKNOWN_DEAL")
+      Some(d) => d
+
+  function held_deal(ref : string) : deal =
+    let d = get(ref)
+    require(d.state == "held", "NOT_HELD")
+    d

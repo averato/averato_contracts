@@ -1,0 +1,113 @@
+// SessionEscrow: agents pay for compute in AVERa as metered sessions (M-6; averato_payment_rings
+// docs/METERED_SESSIONS.md). A one-way payment channel with NO ADMIN and no fee: only the agent's
+// signature on a running total, and time, decide.
+//   - The agent opens a session with a provider (the most it may cost, how long it lasts, the grace before
+//     it may take its money back, and how much it allows unvouchered — the last for the person to see),
+//     then pays `max` in with AgentToken.transfer_call, in its own transaction. The session is held.
+//   - Off the chain, the agent signs vouchers for the running total, signed with its own chain key over
+//     blake2b of voucher_text(ref, total): "AVERa session|<escrow>|<ref>|<total>|<network_id>". Totals only
+//     rise; the provider keeps the latest.
+//   - The provider closes once, with the latest voucher: it is paid the total and the rest goes back to the
+//     agent, in the same transaction. A closed session takes no further voucher.
+//   - If the provider never closes, the agent takes its money back once `until + grace` has passed; several
+//     sessions in one transaction.
+//   - A session never paid in can be cancelled by the agent.
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+contract interface Token =
+  entrypoint transfer : (address, int, string) => unit
+
+contract SessionEscrow =
+
+  record session =
+    { agent : address, provider : address, max : int, until : int, grace : int, max_unvouchered : int,
+      total : int, state : string }                                   // opened | held | closed | reclaimed | cancelled
+
+  record state = { token : Token, network_id : string, max_session_ms : int, max_grace_ms : int,
+                   sessions : map(string, session), held : int }
+
+  datatype event =
+      Opened(address, address, int, string)     // agent, provider, max, session
+    | Held(string)
+    | Closed(address, int, string)              // provider, total paid, session
+    | Returned(address, int, string)            // agent, amount back, session
+    | Reclaimed(address, int, string)           // agent, amount, session
+    | Cancelled(string)
+
+  entrypoint init(token : Token, network_id : string, max_session_ms : int, max_grace_ms : int) : state =
+    require(max_session_ms > 0 && max_grace_ms > 0, "BAD_TIMES")
+    { token = token, network_id = network_id, max_session_ms = max_session_ms, max_grace_ms = max_grace_ms,
+      sessions = {}, held = 0 }
+
+  entrypoint session(ref : string) : option(session) = Map.lookup(ref, state.sessions)
+  entrypoint held() : int = state.held
+  entrypoint limits() : int * int = (state.max_session_ms, state.max_grace_ms)
+
+  // The exact text an agent signs (blake2b of it) for a running total.
+  entrypoint voucher_text(ref : string, total : int) : string =
+    String.concats(["AVERa session|", Address.to_str(Contract.address), "|", ref, "|", Int.to_str(total), "|", state.network_id])
+
+  stateful entrypoint open(ref : string, provider : address, max : int, duration_ms : int, grace_ms : int, max_unvouchered : int) =
+    require(!Map.member(ref, state.sessions), "DUPLICATE_SESSION")
+    require(max > 0, "BAD_AMOUNT")
+    require(duration_ms > 0 && duration_ms =< state.max_session_ms, "BAD_DURATION")
+    require(grace_ms > 0 && grace_ms =< state.max_grace_ms, "BAD_GRACE")
+    require(max_unvouchered >= 0 && max_unvouchered =< max, "BAD_UNVOUCHERED")
+    let agent = Call.caller
+    require(agent != provider, "SAME_ACCOUNT")
+    put(state{ sessions[ref] = { agent = agent, provider = provider, max = max, until = Chain.timestamp + duration_ms,
+                                 grace = grace_ms, max_unvouchered = max_unvouchered, total = 0, state = "opened" } })
+    Chain.event(Opened(agent, provider, max, ref))
+
+  // Called by AgentToken.transfer_call, in the agent's own transaction: exactly `max`.
+  stateful entrypoint on_receive(from : address, amount : int, ref : string) =
+    require(Call.caller == state.token.address, "FORBIDDEN")
+    let s = get(ref)
+    require(s.state == "opened", "NOT_OPEN")
+    require(from == s.agent, "NOT_THE_AGENT")
+    require(amount == s.max, "WRONG_AMOUNT")
+    put(state{ sessions[ref] = s{ state = "held" }, held @ h = h + amount })
+    Chain.event(Held(ref))
+
+  // The provider, once: the total the agent signed (at most max) to it, the rest back to the agent.
+  stateful entrypoint close(ref : string, total : int, sig : signature) =
+    let s = get(ref)
+    require(s.state == "held", "NOT_HELD")
+    require(Call.caller == s.provider, "NOT_THE_PROVIDER")
+    require(total >= 0 && total =< s.max, "BAD_TOTAL")
+    require(Crypto.verify_sig(String.blake2b(voucher_text(ref, total)), s.agent, sig), "BAD_VOUCHER")
+    put(state{ sessions[ref] = s{ state = "closed", total = total }, held @ h = h - s.max })
+    if(total > 0) state.token.transfer(s.provider, total, String.concat("session|", ref))
+    if(s.max - total > 0) state.token.transfer(s.agent, s.max - total, String.concat("session-back|", ref))
+    Chain.event(Closed(s.provider, total, ref))
+    Chain.event(Returned(s.agent, s.max - total, ref))
+
+  // The agent takes back sessions the provider never closed, once until + grace has passed.
+  stateful entrypoint reclaim(refs : list(string)) =
+    require(refs != [], "NOTHING_TO_RECLAIM")
+    List.foreach(refs, reclaim_one)
+
+  // A session never paid in: the agent ends it.
+  stateful entrypoint cancel(ref : string) =
+    let s = get(ref)
+    require(s.state == "opened", "NOT_OPEN")
+    require(Call.caller == s.agent, "NOT_THE_AGENT")
+    put(state{ sessions[ref] = s{ state = "cancelled" } })
+    Chain.event(Cancelled(ref))
+
+  stateful function reclaim_one(ref : string) =
+    let s = get(ref)
+    require(s.state == "held", "NOT_HELD")
+    require(Call.caller == s.agent, "NOT_THE_AGENT")
+    require(Chain.timestamp > s.until + s.grace, "NOT_YET")
+    put(state{ sessions[ref] = s{ state = "reclaimed" }, held @ h = h - s.max })
+    state.token.transfer(s.agent, s.max, String.concat("session-reclaim|", ref))
+    Chain.event(Reclaimed(s.agent, s.max, ref))
+
+  function get(ref : string) : session =
+    switch(Map.lookup(ref, state.sessions))
+      None => abort("NO_SUCH_SESSION")
+      Some(s) => s

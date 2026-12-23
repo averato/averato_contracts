@@ -1,0 +1,36 @@
+{
+  "authorization": {
+    "amount": "40000000",
+    "asset": "AVERa",
+    "from": "ak_2dqvheyJXzEYpywfm8g7TshzLbaXWTwHKQPkh4rYX3Db2B3TPZ",
+    "network": "averato:test-city",
+    "nonce": "0000000000000000000000000000000000000000000000000000000000000001",
+    "reference": "https://shop/orders",
+    "to": "ak_pzM3irqC1RTDuggLBK1LzGNbmsg4SbX8VE5FYdxCkC8ZDGbcb",
+    "validBefore": "1120"
+  },
+  "fields": [
+    "from",
+    "to",
+    "amount",
+    "asset",
+    "network",
+    "reference",
+    "validBefore",
+    "nonce"
+  ],
+  "format": "averato-x402-vector/1",
+  "key": {
+    "account": "ak_2dqvheyJXzEYpywfm8g7TshzLbaXWTwHKQPkh4rYX3Db2B3TPZ",
+    "public_key_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+  },
+  "made_by": "eagent (commerce_avera_test, vector_test/0)",
+  "rule": "signing_input = \"averato-x402-v1:\" followed by the authorization's JCS (RFC 8785); no field holds a quote, a backslash or a control character; sign ed25519 over SHA-256(signing_input); Sophia: Crypto.verify_sig(sha256, pubkey, sig)",
+  "sha256_hex": "3b0febd029fb3e71290ea464fd4a646972be2432a8db9a8c643509143193d56e",
+  "signature_base64url": "6Y5msFjt1ZpNit5GPgddaJf6OLs48TKTXZ_DZ_eLGchsdInWUtS82NKMW1lK8WSrUgL5pIJvOXQ_hNQT6BKDBg",
+  "signature_hex": "e98e66b058edd59a4d8ade463e075d6897fa38bb38f132935d9fc367f78b19c86c7489d652d4bcd8d28c5b594af164ab5202f9a4826f39743f84d413e8128306",
+  "signing_input": "averato-x402-v1:{\"amount\":\"40000000\",\"asset\":\"AVERa\",\"from\":\"ak_2dqvheyJXzEYpywfm8g7TshzLbaXWTwHKQPkh4rYX3Db2B3TPZ\",\"network\":\"averato:test-city\",\"nonce\":\"0000000000000000000000000000000000000000000000000000000000000001\",\"reference\":\"https://shop/orders\",\"to\":\"ak_pzM3irqC1RTDuggLBK1LzGNbmsg4SbX8VE5FYdxCkC8ZDGbcb\",\"validBefore\":\"1120\"}",
+  "signing_input_hex": "6176657261746f2d783430322d76313a7b22616d6f756e74223a223430303030303030222c226173736574223a224156455261222c2266726f6d223a22616b5f326471766865794a587a4559707977666d3867375473687a4c626158575477484b51506b683472595833446232423354505a222c226e6574776f726b223a226176657261746f3a746573742d63697479222c226e6f6e6365223a2230303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303030303031222c227265666572656e6365223a2268747470733a2f2f73686f702f6f7264657273222c22746f223a22616b5f707a4d3369727143315254447567674c424b314c7a474e626d7367345362583856453546596478436b43385a4447626362222c2276616c69644265666f7265223a2231313230227d",
+  "warning": "TEST-ONLY key: RFC 8032's first test vector. Never use it."
+}

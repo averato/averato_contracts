@@ -1,0 +1,75 @@
+// AverEscrow: selling AVER back to a licensed producer (docs/AVERATO_LEDGER_
+// SPEC.md §7a, decision D18). The seller's AVER waits here, not in an
+// account Averato controls, while the producer pays the euros:
+//   - in: only through AverToken.deposit_escrow, signed by the seller;
+//   - to the producer: when the seller confirms the euros arrived (release),
+//     or by the admin (2 of 3) settling a dispute;
+//   - back to the seller: when the producer declines, when the deadline
+//     (`hold_ms', 7 days) has passed, or by the admin settling a dispute.
+// Each order (ref) is held once and ends once.
+@compiler >= 8
+
+include "String.aes"
+
+contract interface Token =
+  entrypoint transfer : (address, int, string) => unit
+
+contract AverEscrow =
+
+  record sale = { seller : address, producer : address, amount : int, deadline : int, state : string }
+
+  record state =
+    { token   : Token,
+      admin   : address,
+      hold_ms : int,
+      sales   : map(string, sale),
+      held    : int }
+
+  datatype event =
+      Held(address, int, string)          // seller, amount, order
+    | Released(address, int, string)      // producer, amount, order
+    | Refunded(address, int, string)      // seller, amount, order
+
+  entrypoint init(token : Token, admin : address, hold_ms : int) : state =
+    require(hold_ms > 0, "BAD_HOLD")
+    { token = token, admin = admin, hold_ms = hold_ms, sales = {}, held = 0 }
+
+  entrypoint sale(ref : string) : option(sale) = Map.lookup(ref, state.sales)
+  entrypoint held() : int = state.held
+  entrypoint hold_ms() : int = state.hold_ms
+
+  // Called by AverToken.deposit_escrow, in the seller's own transaction.
+  stateful entrypoint received(seller : address, producer : address, amount : int, ref : string) =
+    require(Call.caller == state.token.address, "FORBIDDEN")
+    require(!Map.member(ref, state.sales), "DUPLICATE_ORDER")
+    put(state{ sales[ref] = { seller = seller, producer = producer, amount = amount,
+                              deadline = Chain.timestamp + state.hold_ms, state = "held" },
+               held @ h = h + amount })
+    Chain.event(Held(seller, amount, ref))
+
+  // The euros arrived: the seller (or the admin, settling a dispute).
+  stateful entrypoint release(ref : string) =
+    let s = held_sale(ref)
+    require(Call.caller == s.seller || Call.caller == state.admin, "FORBIDDEN")
+    finish(ref, s, "released")
+    state.token.transfer(s.producer, s.amount, String.concat("release|", ref))
+    Chain.event(Released(s.producer, s.amount, ref))
+
+  // Back to the seller: the producer declines, the deadline has passed, or
+  // the admin settles a dispute.
+  stateful entrypoint refund(ref : string) =
+    let s = held_sale(ref)
+    require(Call.caller == s.producer || Call.caller == state.admin || Chain.timestamp > s.deadline, "NOT_YET")
+    finish(ref, s, "refunded")
+    state.token.transfer(s.seller, s.amount, String.concat("refund|", ref))
+    Chain.event(Refunded(s.seller, s.amount, ref))
+
+  function held_sale(ref : string) : sale =
+    switch(Map.lookup(ref, state.sales))
+      None => abort("UNKNOWN_ORDER")
+      Some(s) =>
+        require(s.state == "held", "NOT_HELD")
+        s
+
+  stateful function finish(ref : string, s : sale, st : string) =
+    put(state{ sales[ref] = s{ state = st }, held @ h = h - s.amount })

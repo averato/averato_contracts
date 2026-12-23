@@ -1,0 +1,90 @@
+// BulkPay: one payer pays many payees at once (P-3: bulk payments and payroll). NO ADMIN, no fee; AVER held only between a batch's funding and its payout.
+//   - The payer prepares a batch in its own transaction: an id, and the list of (payee, amount).
+//   - The payer then sends exactly the batch's total with AverToken.transfer_call, in its own transaction (the payer's
+//     own limits apply to the total): the batch is funded.
+//   - Anyone (the Ledger, at once) then pays it out: every payee in one transaction, all or none. (FATE refuses a
+//     re-entrant call, so the payout cannot happen inside the token's own transfer_call.)
+//   - A batch not yet paid out can be cancelled by its payer; a funded one returns its total to the payer.
+//   - Each (payer, id) is used once. So a payroll of N wages needs two signatures, not N.
+@compiler >= 8
+
+include "List.aes"
+include "String.aes"
+
+contract interface Token =
+  entrypoint transfer : (address, int, string) => unit
+
+contract BulkPay =
+
+  record batch = { items : list(address * int), total : int, state : string }   // prepared | funded | paid | cancelled
+  record state = { token : Token, batches : map(string, batch), max_items : int, held : int }
+
+  datatype event =
+      Prepared(address, string, int, int)       // payer, id, payees, total
+    | Funded(address, string, int)
+    | Paid(address, string, int, int)
+    | Cancelled(address, string)
+
+  entrypoint init(token : Token, max_items : int) : state =
+    require(max_items > 0, "BAD_MAX")
+    { token = token, batches = {}, max_items = max_items, held = 0 }
+
+  entrypoint batch(payer : address, id : string) : option(batch) = Map.lookup(key(payer, id), state.batches)
+  entrypoint max_items() : int = state.max_items
+  entrypoint held() : int = state.held
+
+  // The payer's own transaction: the batch, each payee once, each amount above zero.
+  stateful entrypoint prepare(id : string, items : list(address * int)) =
+    let payer = Call.caller
+    let k = key(payer, id)
+    require(String.length(id) > 0 && String.length(id) =< 64 && String.contains(id, "|") == None, "BAD_ID")
+    require(!Map.member(k, state.batches), "DUPLICATE_BATCH")
+    let n = List.length(items)
+    require(n > 0 && n =< state.max_items, "BAD_SIZE")
+    require(List.all((p) => switch(p) (_, x) => x > 0, items), "BAD_AMOUNT")
+    let payees = List.map((p) => switch(p) (a, _) => a, items)
+    require(List.length(unique(payees)) == n, "DUPLICATE_PAYEE")
+    require(!List.contains(payer, payees), "SAME_ACCOUNT")
+    let total = List.foldl((t, p) => switch(p) (_, x) => t + x, 0, items)
+    put(state{ batches[k] = { items = items, total = total, state = "prepared" } })
+    Chain.event(Prepared(payer, id, n, total))
+
+  // Called by AverToken.transfer_call, in the payer's own transaction (ref = the batch's id): exactly the total.
+  stateful entrypoint on_receive(from : address, amount : int, ref : string) =
+    require(Call.caller == state.token.address, "FORBIDDEN")
+    let k = key(from, ref)
+    let b = switch(Map.lookup(k, state.batches))
+      None => abort("NO_BATCH")
+      Some(x) => x
+    require(b.state == "prepared", "NOT_PREPARED")
+    require(amount == b.total, "WRONG_AMOUNT")
+    put(state{ batches[k] = b{ state = "funded" }, held @ h = h + amount })
+    Chain.event(Funded(from, ref, amount))
+
+  // Anyone: a funded batch paid out to every payee, all or none.
+  stateful entrypoint pay(payer : address, id : string) =
+    let k = key(payer, id)
+    let b = switch(Map.lookup(k, state.batches))
+      None => abort("NO_BATCH")
+      Some(x) => x
+    require(b.state == "funded", "NOT_FUNDED")
+    put(state{ batches[k] = b{ state = "paid" }, held @ h = h - b.total })
+    List.foreach(b.items, (p) => switch(p) (a, x) => state.token.transfer(a, x, String.concat("bulk|", id)))
+    Chain.event(Paid(payer, id, List.length(b.items), b.total))
+
+  stateful entrypoint cancel(id : string) =
+    let k = key(Call.caller, id)
+    let b = switch(Map.lookup(k, state.batches))
+      None => abort("NO_BATCH")
+      Some(x) => x
+    require(b.state == "prepared" || b.state == "funded", "NOT_CANCELLABLE")
+    put(state{ batches[k] = b{ state = "cancelled" } })
+    if(b.state == "funded")
+      put(state{ held @ h = h - b.total })
+      state.token.transfer(Call.caller, b.total, String.concat("bulk-cancel|", id))
+    Chain.event(Cancelled(Call.caller, id))
+
+  function key(payer : address, id : string) : string = String.concats([Address.to_str(payer), "|", id])
+
+  function unique(xs : list(address)) : list(address) =
+    List.foldl((acc, x) => if(List.contains(x, acc)) acc else x :: acc, [], xs)

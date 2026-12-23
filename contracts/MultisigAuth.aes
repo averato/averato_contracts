@@ -1,0 +1,52 @@
+// The authorization contract of Averato's admin account (and the recovery
+// role): a generalized account that acts only when `threshold' of its keys
+// have signed the transaction, 2 of 3 by default
+// (docs/AVERATO_LEDGER_SPEC.md §6.4). Each key is an ordinary ed25519
+// account key held by one named person (decision D6). A signature by a key
+// outside the list, or a second signature by the same key, does not count;
+// a nonce that only goes up stops a signed transaction from being replayed.
+@compiler >= 8
+
+include "List.aes"
+include "Pair.aes"
+
+contract MultisigAuth =
+
+  record state = { keys : list(address), threshold : int, nonce : int }
+
+  datatype event = KeysChanged(int)
+
+  entrypoint init(keys : list(address), threshold : int) : state =
+    require(threshold >= 1 && threshold =< List.length(keys), "BAD_THRESHOLD")
+    require(List.length(unique(keys)) == List.length(keys), "DUPLICATE_KEY")
+    { keys = keys, threshold = threshold, nonce = 1 }
+
+  entrypoint keys() : list(address) = state.keys
+  entrypoint threshold() : int = state.threshold
+  entrypoint next_nonce() : int = state.nonce
+
+  // Called by the node for every meta-transaction of the admin account.
+  stateful entrypoint authorize(n : int, sigs : list(address * signature)) : bool =
+    require(n == state.nonce, "BAD_NONCE")
+    switch(Auth.tx_hash)
+      None => abort("NO_TX_HASH")
+      Some(h) =>
+        put(state{ nonce = n + 1 })
+        let signers = unique(List.map(Pair.fst, List.filter((p) => valid(h, p), sigs)))
+        List.length(signers) >= state.threshold
+
+  // A key change is a transaction of the admin account itself, so it needs
+  // `threshold' signatures like anything else.
+  stateful entrypoint set_keys(keys : list(address), threshold : int) =
+    require(Call.caller == Call.origin, "FORBIDDEN")
+    require(threshold >= 1 && threshold =< List.length(keys), "BAD_THRESHOLD")
+    require(List.length(unique(keys)) == List.length(keys), "DUPLICATE_KEY")
+    put(state{ keys = keys, threshold = threshold })
+    Chain.event(KeysChanged(threshold))
+
+  function valid(h : hash, p : address * signature) : bool =
+    switch(p)
+      (k, sig) => List.contains(k, state.keys) && Crypto.verify_sig(h, k, sig)
+
+  function unique(xs : list(address)) : list(address) =
+    List.foldl((acc, x) => if(List.contains(x, acc)) acc else x :: acc, [], xs)
