@@ -61,7 +61,11 @@ contract interface At =
 contract EnergyMint =
 
   record producer = { meter : address, capacity_w : int, licence : string, active : bool }
-  record consumer = { producer : address, meter : address, debt : int, debt_cycle : int, active : bool }
+  // debt: all it owes; debt_cycle: the cycle of its oldest unpaid part; last_cycle and last_cycle_debt: the latest
+  // cycle with deliveries and what they added. What is owed from cycles before the current one is overdue; it is
+  // paid first, so paying it lifts the restriction even while the current cycle's debt is still open.
+  record consumer = { producer : address, meter : address, debt : int, debt_cycle : int, active : bool,
+                      last_cycle : int, last_cycle_debt : int }
   record line = { kind : string, limit : int, drawn : int }        // kind: "essential" or "firm"
 
   record state =
@@ -141,6 +145,12 @@ contract EnergyMint =
       Some(k) => overdue(k, now_cycle())
 
   entrypoint household(c : address) : bool = Map.lookup_default(c, state.households, false)
+
+  // What the consumer owes from cycles before the current one (what makes it restricted), by this contract's rule.
+  entrypoint overdue_of(c : address) : int =
+    switch(Map.lookup(c, state.consumers))
+      None => 0
+      Some(k) => overdue_amount(k, now_cycle())
   entrypoint is_sealed() : bool = state.sealed
   entrypoint line(a : address) : option(line) = Map.lookup(a, state.lines)
   entrypoint ceiling(p : address) : int = Map.lookup_default(p, state.ceilings, 0)
@@ -182,7 +192,8 @@ contract EnergyMint =
   stateful entrypoint set_consumer(a : address, producer : address, meter : address, active : bool) =
     admin_or_operator()
     require(Map.member(producer, state.producers), "UNKNOWN_PRODUCER")
-    let k0 = Map.lookup_default(a, state.consumers, { producer = producer, meter = meter, debt = 0, debt_cycle = 0, active = active })
+    let k0 = Map.lookup_default(a, state.consumers, { producer = producer, meter = meter, debt = 0, debt_cycle = 0, active = active,
+                                                      last_cycle = 0, last_cycle_debt = 0 })
     put(state{ consumers[a] = k0{ producer = producer, meter = meter, active = active } })
     Chain.event(ConsumerSet(a, producer))
 
@@ -204,6 +215,7 @@ contract EnergyMint =
     if(kind == "essential") require(household(a), "NOT_A_HOUSEHOLD")
     let l0 = Map.lookup_default(a, state.lines, { kind = kind, limit = 0, drawn = 0 })
     require(l0.kind == kind, "OTHER_KIND")
+    require(limit >= l0.drawn, "BELOW_DRAWN")      // never cut below what is drawn (Payment Rings §8, crisis rule)
     // the operator raises a line only up to its cap; lowering is always allowed
     if(Call.caller != state.admin) require(limit =< l0.limit || limit =< state.operator_line_cap, "ABOVE_OPERATOR_CAP")
     put(state{ lines[a] = l0{ limit = limit } })
@@ -225,7 +237,7 @@ contract EnergyMint =
     require(from_balance >= 0 && from_credit > 0 && from_balance + from_credit =< k.debt, "OVER_DEBT")
     require(l.drawn + from_credit =< l.limit, "CREDIT_LIMIT")
     seal_on_use()
-    put(state{ consumers[c] = k{ debt = k.debt - from_balance - from_credit },
+    put(state{ consumers[c] = pay(k, from_balance + from_credit),
                lines[c] = l{ drawn = l.drawn + from_credit },
                total_settled @ t = t + from_balance })
     if(from_balance > 0) state.token.settle_burn(c, from_balance, ref)
@@ -257,7 +269,7 @@ contract EnergyMint =
         None => 0
     require(from_balance + from_credit > 0, "NOTHING_ALLOWED")
     seal_on_use()
-    put(state{ consumers[c] = k{ debt = k.debt - from_balance - from_credit }, total_settled @ t = t + from_balance })
+    put(state{ consumers[c] = pay(k, from_balance + from_credit), total_settled @ t = t + from_balance })
     if(from_credit > 0) put(state{ lines[c] @ l = l{ drawn = l.drawn + from_credit } })
     if(from_balance > 0) state.token.settle_burn(c, from_balance, String.concat("auto|", ref))
     Chain.event(SettledWithCredit(c, from_balance, from_credit))
@@ -269,6 +281,7 @@ contract EnergyMint =
       None => abort("NO_LINE")
       Some(x) => x
     require(l.kind == "firm", "NOT_A_FIRM_LINE")
+    require(!restricted(c), "BLOCKED_UNSETTLED_DEBT")    // no new credit while it owes electricity from an earlier cycle
     require(amount > 0 && l.drawn + amount =< l.limit, "CREDIT_LIMIT")
     seal_on_use()
     put(state{ lines[c] = l{ drawn = l.drawn + amount }, total_minted @ t = t + amount })
@@ -351,7 +364,9 @@ contract EnergyMint =
     importing()
     require(Map.member(producer, state.producers), "UNKNOWN_PRODUCER")
     require(debt >= 0 && debt_cycle >= 0, "BAD_AMOUNT")
-    put(state{ consumers[a] = { producer = producer, meter = meter, debt = debt, debt_cycle = debt_cycle, active = active },
+    // (the replaced contract kept no split: the whole debt counts as from its debt_cycle)
+    put(state{ consumers[a] = { producer = producer, meter = meter, debt = debt, debt_cycle = debt_cycle, active = active,
+                                last_cycle = debt_cycle, last_cycle_debt = debt },
                households[a] = is_household })
     Chain.event(Imported(a, debt))
 
@@ -412,7 +427,7 @@ contract EnergyMint =
     put(state{ delivered[(c, hour)] = true })
     if(m > 0)
       put(state{ allocated[(k.producer, hour)] = allocated(k.producer, hour) + m,
-                 consumers[c] = k{ debt = k.debt + m, debt_cycle = if(k.debt == 0) cycle_of(hour) else k.debt_cycle },
+                 consumers[c] = add_debt(k, m, cycle_of(hour)),
                  total_minted @ t = t + m })
       state.token.mint_energy(k.producer, m, String.concats(["energy|", Int.to_str(hour)]))
     Chain.event(Delivered(c, hour, m))
@@ -428,13 +443,40 @@ contract EnergyMint =
       Some(x) => x
     require(amount > 0 && amount =< k.debt, "OVER_DEBT")
     seal_on_use()
-    put(state{ consumers[c] = k{ debt = k.debt - amount }, total_settled @ t = t + amount })
+    put(state{ consumers[c] = pay(k, amount), total_settled @ t = t + amount })
     state.token.settle_burn(c, amount, ref)
     Chain.event(Settled(c, amount))
 
   // -- Helpers ---------------------------------------------------------------------------
 
-  function overdue(k : consumer, now_cycle : int) : bool = k.debt > 0 && now_cycle > k.debt_cycle
+  // What a consumer owes from cycles before `cycle'.
+  function overdue_amount(k : consumer, cycle : int) : int =
+    if(k.debt == 0)
+      0
+    elif(k.last_cycle < cycle)
+      k.debt
+    else
+      k.debt - k.last_cycle_debt
+  function overdue(k : consumer, cycle : int) : bool = overdue_amount(k, cycle) > 0
+
+  // A delivery in `cycle' adds to the debt.
+  function add_debt(k : consumer, m : int, cycle : int) : consumer =
+    if(k.debt == 0)
+      k{ debt = m, debt_cycle = cycle, last_cycle = cycle, last_cycle_debt = m }
+    elif(cycle > k.last_cycle)
+      k{ debt = k.debt + m, last_cycle = cycle, last_cycle_debt = m }
+    elif(cycle == k.last_cycle)
+      k{ debt = k.debt + m, last_cycle_debt = k.last_cycle_debt + m }
+    else
+      k{ debt = k.debt + m, debt_cycle = min(k.debt_cycle, cycle) }      // a late reading for an earlier cycle
+
+  // A settlement pays the oldest part first: what came before the latest cycle, then that cycle's.
+  function pay(k : consumer, amount : int) : consumer =
+    let older = k.debt - k.last_cycle_debt
+    if(amount < older)
+      k{ debt = k.debt - amount }
+    else
+      k{ debt = k.debt - amount, debt_cycle = k.last_cycle, last_cycle_debt = k.last_cycle_debt - (amount - older) }
   function now_cycle() : int = cycle_of(Chain.timestamp / 3600000)
 
   function signed(meter : address, kind : string, a : address, hour : int, amount : int, sig : signature) : bool =

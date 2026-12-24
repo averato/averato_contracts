@@ -106,6 +106,41 @@ test('A consumer with debt from an earlier cycle gets no new deliveries until it
   await balanced()
 })
 
+test('Paying the debt from earlier cycles lifts the restriction, while this cycle\'s debt stays open (oldest first)', async () => {
+  const { t, e, produce, consume, balanced } = await setup()
+  const now = BigInt(Math.floor(Date.now() / 3600000))
+  const C0 = (now / CYCLE) * CYCLE                                         // the first hour of the current cycle
+  await e.set_household(alice.address, true, as(admin))
+  await produce(H, kWh(5)); await produce(C0, kWh(5))
+  await consume(alice, H, kWh(2))                                          // an earlier cycle: overdue
+  await consume(alice, C0, kWh(1))                                         // this cycle: not due yet (a household's readings go on, C8)
+  assert.equal(await debt(e, alice), kWh(3))
+  assert.equal(await read(e.overdue_of(alice.address)), kWh(2))
+  assert.equal(await read(e.restricted(alice.address)), true)
+  await t.transfer(alice.address, kWh(3), 'goods', as(producer))
+  await e.settle(kWh(1), 's1', as(alice))                                  // part of the old debt: still restricted
+  assert.equal(await read(e.overdue_of(alice.address)), kWh(1))
+  assert.equal(await read(e.restricted(alice.address)), true)
+  await e.settle(kWh(1), 's2', as(alice))                                  // the old debt paid: no longer restricted
+  assert.equal(await read(e.overdue_of(alice.address)), 0n)
+  assert.equal(await read(e.restricted(alice.address)), false)
+  assert.equal(await debt(e, alice), kWh(1))                               // this cycle's 1 kWh is still owed
+  assert.equal((await read(e.consumer(alice.address))).debt_cycle, C0 / CYCLE)   // and is due at the end of this cycle
+  await e.settle(kWh(1), 's3', as(alice))
+  assert.equal(await debt(e, alice), 0n)
+  // A company: its old debt paid, it is supplied again, and this cycle's use is not overdue.
+  await produce(H + 1n, kWh(5))
+  await consume(bob, H + 1n, kWh(2))
+  assert.equal(await read(e.blocked(bob.address)), true)
+  await t.transfer(bob.address, kWh(2), 'goods-b', as(producer))
+  await e.settle(kWh(2), 'sb', as(bob))
+  assert.equal(await read(e.blocked(bob.address)), false)
+  await consume(bob, C0, kWh(1))
+  assert.equal(await read(e.restricted(bob.address)), false)
+  assert.equal(await read(e.blocked(bob.address)), false)
+  await balanced()
+})
+
 test('A household with debt from an earlier cycle keeps its electricity: restricted, never blocked (C8)', async () => {
   const { t, e, produce, consume, balanced } = await setup()
   await assert.rejects(e.set_household(outsider.address, true, as(admin)), /UNKNOWN_CONSUMER/)
@@ -204,6 +239,24 @@ test('A replacement EnergyMint takes over debts and totals; old hours cannot cre
   assert.equal(await read(t.total_supply()), m2 - s2)
 })
 
+test('No new credit while restricted, and a limit never below what is drawn (C8; Payment Rings §8, crisis rule)', async () => {
+  const { t, e, produce, consume, balanced } = await setup()
+  await e.set_line(bob.address, 'firm', kWh(5), as(admin))
+  await e.draw(kWh(2), 'd1', as(bob))
+  await assert.rejects(e.set_line(bob.address, 'firm', kWh(1), as(admin)), /BELOW_DRAWN/)   // 2 drawn: the limit stays >= 2
+  await e.set_line(bob.address, 'firm', kWh(2), as(admin))                                  // down to what is drawn: allowed
+  await e.set_line(bob.address, 'firm', kWh(5), as(admin))
+  await produce(H, kWh(5))
+  await consume(bob, H, kWh(1))                                                               // electricity from an earlier cycle, unpaid
+  assert.equal(await read(e.restricted(bob.address)), true)
+  await assert.rejects(e.draw(kWh(1), 'd2', as(bob)), /BLOCKED_UNSETTLED_DEBT/)              // no new credit while restricted
+  await e.settle(kWh(1), 's', as(bob))                                                        // it pays from the AVER it drew
+  assert.equal(await read(e.restricted(bob.address)), false)
+  await e.draw(kWh(1), 'd3', as(bob))                                                         // and may draw again
+  await e.repay(kWh(2), 'r', as(bob))
+  await balanced()
+})
+
 test('Interest-free credit lines: a household settles partly from its essential line, a firm draws and repays; supply == debts + drawn', async () => {
   const { t, e, produce, consume, balanced } = await setup()
   const owed = async () => {
@@ -294,6 +347,12 @@ test('The Agent Ring: a principal tops up its agent within its ceiling, the agen
   assert.equal(await read(at.balance(agent.address)), 0n)
   assert.equal(await read(e.bridged(alice.address)), kWh(0.5))       // 0.5 AT went to the provider, not back to her
   await atSupply()
+  // C8: while the principal owes electricity from an earlier cycle, it moves no AVER to its agents.
+  await produce(H + 2n, kWh(1)); await consume(alice, H + 2n, kWh(1))
+  assert.equal(await read(e.restricted(alice.address)), true)
+  await assert.rejects(e.bridge_in(agent.address, kWh(0.5), 'b', as(alice)), /BLOCKED_UNSETTLED_DEBT/)
+  await e.settle(kWh(1), 'settle-a', as(alice))
+  assert.equal(await read(e.restricted(alice.address)), false)
   // An own-key agent's AT moves only with the agent's own signature, not its principal's.
   await e.bridge_in(own.address, kWh(0.5), 'topup-own', as(alice))
   await assert.rejects(e.bridge_out(own.address, kWh(0.5), 'x', as(alice)), /NOT_SIGNED_BY_HOLDER/)
