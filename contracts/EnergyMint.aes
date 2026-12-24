@@ -13,8 +13,9 @@
 // - The consumer settles its debt from the AVER it earns by selling goods and
 //   services; settling destroys that AVER (AverToken.settle_burn).
 // - Debt is due by the end of its cycle (`cycle_hours'). While a consumer has
-//   debt from an earlier cycle it is `restricted': no new credit or issuance.
-//   A company's new deliveries are then also refused, and `blocked(consumer)'
+//   debt from an earlier cycle it is `restricted': no new credit and no bridging
+//   to its agents. A company's new deliveries are then also refused (so they
+//   create no AVER), and `blocked(consumer)'
 //   tells the producer's supply relay to stop. A household is never blocked:
 //   its electricity is not stopped by the Ledger and its deliveries continue
 //   (owner's decision C8, Payment Rings: no household loses electricity).
@@ -130,8 +131,10 @@ contract EnergyMint =
       None => true
       Some(k) => !household(c) && overdue(k, now_cycle())
 
-  // Is this consumer restricted now: no new credit or issuance until its debt
+  // Is this consumer restricted now: no new credit and no bridging until its debt
   // from an earlier cycle is settled? For every consumer, household or company.
+  // A household's deliveries still create AVER for its producer (C8); a
+  // company's are refused (report_consumption).
   entrypoint restricted(c : address) : bool =
     switch(Map.lookup(c, state.consumers))
       None => false
