@@ -2,8 +2,8 @@
 // §4; the owner's decisions of 1 Dec 2026): no admin; release or refund by 2 of 3
 // (buyer, seller, relay) or 2 of 2 (direct); the time lock pays the seller unless
 // the buyer disputed; an unresolved dispute goes back to the buyer later. Since
-// MARKET_FORMATS_v0.3 a relay is paid in introductions and its fee is 0; a v0.2 fee
-// is due whatever the outcome (the seller's bond). Supply never changes.
+// MARKET_FORMATS_v0.3 a relay is paid in introductions, never money: a fee above 0 is
+// refused when the deal opens. Supply never changes.
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { encode, decode, Encoding } from '@aeternity/aepp-sdk'
@@ -31,17 +31,14 @@ async function setup() {
   return { t, m, mAccount, bal, pay, balances }
 }
 const relayed = async (x, ref) => {
-  await x.m.open(ref, seller.address, some(relay.address), 100n, 10n, LOCK, as(buyer))
+  await x.m.open(ref, seller.address, some(relay.address), 100n, 0n, LOCK, as(buyer))
   await x.pay(buyer, 100n, ref)
-  assert.equal((await read(x.m.deal(ref))).state, 'opened')         // waits for the seller's bond
-  await x.pay(seller, 10n, ref)
   assert.equal((await read(x.m.deal(ref))).state, 'held')
 }
 
 // v0.3 (the owner's decision of 12 December 2026): a relay is paid in introductions,
 // never money, so a relayed deal arrives with fee 0. Nothing is bonded and nothing is
-// paid out of the price — without `bonded = relay == None || fee == 0` at open, such a
-// deal would wait for a bond of 0, which AverToken refuses, and never be held.
+// paid out of the price.
 test('A relay paid in introductions (fee 0): the deal is held on the buyer\'s payment alone, and the relay is paid nothing', async () => {
   const x = await setup()
   await x.m.open('deal-0', seller.address, some(relay.address), 100n, 0n, LOCK, as(buyer))
@@ -65,21 +62,18 @@ test('A relay paid in introductions (fee 0), refunded: the buyer gets the whole 
   assert.deepEqual(await x.balances(), [1000, 100, 0, 0])
 })
 
-test('A sale through a relay: released by 2 of 3; seller and relay paid at once; supply unchanged', async () => {
+// A relay paid in money is refused when the deal is opened (owner, 24 Dec 2026; conformance matrix row 6): with a
+// relay or without one, and however small the fee.
+test('A relay paid in money is refused: no deal opens with a fee above 0', async () => {
   const x = await setup()
-  await relayed(x, 'deal-1')
-  assert.deepEqual(await x.balances(), [900, 90, 0, 110])
-  await x.m.approve('deal-1', 'release', as(buyer))
-  assert.equal((await read(x.m.deal('deal-1'))).state, 'held')        // one say is not enough
-  await x.m.approve('deal-1', 'release', as(seller))
-  assert.equal((await read(x.m.deal('deal-1'))).state, 'released')
-  // Seller: 90 + 100 (the price less the fee, and its bond back); relay: its fee; the escrow empty.
-  assert.deepEqual(await x.balances(), [900, 190, 10, 0])
-  assert.equal(Number(await read(x.t.total_supply())), 1100)
-  await assert.rejects(x.m.approve('deal-1', 'refund', as(buyer)), /NOT_HELD/)
+  await assert.rejects(x.m.open('deal-1', seller.address, some(relay.address), 100n, 10n, LOCK, as(buyer)), /RELAY_PAID_IN_MONEY/)
+  await assert.rejects(x.m.open('deal-1', seller.address, some(relay.address), 100n, 1n, LOCK, as(buyer)), /RELAY_PAID_IN_MONEY/)
+  await assert.rejects(x.m.open('deal-1', seller.address, NONE, 100n, 1n, LOCK, as(buyer)), /RELAY_PAID_IN_MONEY/)
+  assert.equal(await read(x.m.deal('deal-1')), undefined)
+  assert.deepEqual(await x.balances(), [1000, 100, 0, 0])
 })
 
-test('A dispute through a relay: refunded by buyer and relay; the relay still gets its fee (the bond)', async () => {
+test('A dispute through a relay: refunded by buyer and relay; the relay gets nothing', async () => {
   const x = await setup()
   await relayed(x, 'deal-2')
   await x.m.dispute('deal-2', as(buyer))
@@ -87,7 +81,7 @@ test('A dispute through a relay: refunded by buyer and relay; the relay still ge
   await x.m.approve('deal-2', 'refund', as(buyer))
   await x.m.approve('deal-2', 'refund', as(relay))
   assert.equal((await read(x.m.deal('deal-2'))).state, 'refunded')
-  assert.deepEqual(await x.balances(), [1000, 90, 10, 0])               // buyer whole; seller paid the fee from its bond
+  assert.deepEqual(await x.balances(), [1000, 100, 0, 0])
 })
 
 test('A direct sale: the time lock pays the seller when nobody disputes; not before', async () => {
@@ -123,17 +117,17 @@ test('Guards: parties only; the buyer disputes, in time; exact amounts; only the
   await assert.rejects(x.m.approve('deal-5', 'steal', as(buyer)), /BAD_OUTCOME/)
   await assert.rejects(x.m.on_receive(buyer.address, 100n, 'deal-5', as(buyer)), /FORBIDDEN/)
   await assert.rejects(x.m.open('deal-5', seller.address, NONE, 1n, 0n, LOCK, as(buyer)), /DUPLICATE_DEAL/)
-  await assert.rejects(x.m.open('deal-x', seller.address, NONE, 10n, 1n, LOCK, as(buyer)), /FEE_WITHOUT_RELAY/)
   await assert.rejects(x.m.open('deal-y', seller.address, NONE, 10n, 0n, 999999999n, as(buyer)), /BAD_LOCK/)
   await later(x, Number(LOCK) + 1500)
   await assert.rejects(x.m.dispute('deal-5', as(buyer)), /TOO_LATE/)
-  // A deal whose bond never came: the buyer cancels it and gets its price back.
-  await x.m.open('deal-6', seller.address, some(relay.address), 40n, 4n, LOCK, as(buyer))
+  // A deal never paid in: the wrong amount or a stranger's payment is refused; the buyer cancels it.
+  await x.m.open('deal-6', seller.address, some(relay.address), 40n, 0n, LOCK, as(buyer))
   await assert.rejects(x.pay(buyer, 39n, 'deal-6'), /WRONG_AMOUNT/)
-  await x.pay(buyer, 40n, 'deal-6')
+  await assert.rejects(x.pay(seller, 40n, 'deal-6'), /UNEXPECTED_PAYMENT/)
   await assert.rejects(x.pay(outsider, 4n, 'deal-6'), /SENDER_NOT_ALLOWED|UNEXPECTED_PAYMENT/)
   const before = await x.bal(buyer.address)
   await x.m.cancel('deal-6', as(buyer))
-  assert.equal(await x.bal(buyer.address), before + 40)
+  assert.equal(await x.bal(buyer.address), before)
   assert.equal((await read(x.m.deal('deal-6'))).state, 'cancelled')
+  await assert.rejects(x.pay(buyer, 40n, 'deal-6'), /NOT_OPEN/)
 })

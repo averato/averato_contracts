@@ -7,20 +7,21 @@
 //   - Since MARKET_FORMATS_v0.3 (the owner's decision of 12 December 2026) a
 //     relay is NEVER paid in money: no charge may be proportional to a payment
 //     (Payment Rings FI-12, C-3), so a relay is paid in introductions, agreed
-//     off the chain. `fee` therefore arrives as 0, nothing is bonded and nothing
-//     is paid out of the price. The field and the bond stay here for deals made
-//     under v0.2: a deal with a fee above 0 still needs the seller's bond, which
-//     is due whatever the outcome (E6b), so such a relay gains nothing by siding
-//     with anyone.
+//     off the chain. This contract REFUSES a fee above 0 when a deal is opened
+//     (RELAY_PAID_IN_MONEY; owner, 24 Dec 2026; conformance matrix row 6), as the
+//     Ledger and the Messenger already do, so nothing is ever bonded and nothing is
+//     paid out of the price. `fee` stays in open() and in the deal record, always
+//     0, so that the interface the Ledger and the Messenger read stays the same.
+//     (Deals made under v0.2, with a fee and the seller's bond, stay in the
+//     earlier escrow, which still settles them.)
 //   - Release (to seller and relay at once) or refund (to the buyer) when enough
 //     parties agree: 2 of 3 (buyer, seller, relay) for a relayed sale, 2 of 2
 //     (buyer, seller) for a direct one.
 //   - The time lock: once it passes with no dispute, anyone may settle it, and
 //     the seller is paid. Only the buyer can open a dispute, before then. A dispute
 //     nobody resolves goes back to the buyer after `dispute_ms` (60 days; E6a).
-//   - Release: the seller gets the price (less a v0.2 fee to the relay, plus its
-//     bond back). Refund: the buyer gets the whole price (a v0.2 fee goes to the
-//     relay from the bond).
+//   - Release: the seller gets the whole price. Refund: the buyer gets the whole
+//     price. The relay, if any, gets nothing from either.
 // Each deal (ref) is opened once and ends once.
 @compiler >= 8
 
@@ -43,7 +44,7 @@ contract MarketEscrow =
     | Held(string)
     | Released(address, int, string)            // seller, amount, deal
     | Refunded(address, int, string)            // buyer, amount, deal
-    | FeePaid(address, int, string)             // relay, fee, deal
+    | FeePaid(address, int, string)             // never emitted since a fee is refused; kept so the interface stays the same
     | Disputed(string)
     | Cancelled(string)
 
@@ -57,36 +58,29 @@ contract MarketEscrow =
   // The buyer opens the deal: the terms both signed off-chain (the purchase contract).
   stateful entrypoint open(ref : string, seller : address, relay : option(address), price : int, fee : int, lock_ms : int) =
     require(!Map.member(ref, state.deals), "DUPLICATE_DEAL")
-    require(price > 0 && fee >= 0 && fee < price, "BAD_AMOUNTS")
+    require(price > 0, "BAD_AMOUNTS")
+    require(fee == 0, "RELAY_PAID_IN_MONEY")
     require(lock_ms > 0 && lock_ms =< state.max_lock_ms, "BAD_LOCK")
     let buyer = Call.caller
     require(buyer != seller, "SAME_ACCOUNT")
     switch(relay)
-      None => require(fee == 0, "FEE_WITHOUT_RELAY")
+      None => ()
       Some(r) => require(r != seller && r != buyer, "BAD_RELAY")
     put(state{ deals[ref] = { buyer = buyer, seller = seller, relay = relay, price = price, fee = fee, lock_ms = lock_ms,
-                              paid = false, bonded = relay == None || fee == 0, lock_until = 0, disputed = false, dispute_until = 0,
+                              paid = false, bonded = true, lock_until = 0, disputed = false, dispute_until = 0,
                               release_by = {}, refund_by = {}, state = "opened" } })
     Chain.event(Opened(buyer, seller, price, ref))
 
-  // Called by AverToken.transfer_call, in the payer's own transaction: the price
-  // from the buyer, or the fee's bond from the seller.
+  // Called by AverToken.transfer_call, in the buyer's own transaction: the price.
   stateful entrypoint on_receive(from : address, amount : int, ref : string) =
     require(Call.caller == state.token.address, "FORBIDDEN")
     let d = get(ref)
     require(d.state == "opened", "NOT_OPEN")
-    let d2 =
-      if(from == d.buyer && !d.paid)
-        require(amount == d.price, "WRONG_AMOUNT")
-        d{ paid = true }
-      elif(from == d.seller && !d.bonded)
-        require(amount == d.fee, "WRONG_AMOUNT")
-        d{ bonded = true }
-      else
-        abort("UNEXPECTED_PAYMENT")
-    let d3 = if(d2.paid && d2.bonded) d2{ state = "held", lock_until = Chain.timestamp + d2.lock_ms } else d2
-    put(state{ deals[ref] = d3, held @ h = h + amount })
-    if(d3.state == "held") Chain.event(Held(ref))
+    require(from == d.buyer && !d.paid, "UNEXPECTED_PAYMENT")
+    require(amount == d.price, "WRONG_AMOUNT")
+    put(state{ deals[ref] = d{ paid = true, state = "held", lock_until = Chain.timestamp + d.lock_ms },
+               held @ h = h + amount })
+    Chain.event(Held(ref))
 
   // A party's say: "release" or "refund". Its latest say counts.
   stateful entrypoint approve(ref : string, outcome : string) =
@@ -118,37 +112,22 @@ contract MarketEscrow =
     elif(d.disputed && Chain.timestamp > d.dispute_until) refund(ref, d)
     else abort("NOT_YET")
 
-  // A deal never fully paid in (the bond never came, say): the buyer or the
-  // seller ends it; whatever arrived goes back.
+  // A deal never paid in: the buyer or the seller ends it.
   stateful entrypoint cancel(ref : string) =
     let d = get(ref)
     require(d.state == "opened", "NOT_OPEN")
     require(Call.caller == d.buyer || Call.caller == d.seller, "NOT_A_PARTY")
     put(state{ deals[ref] = d{ state = "cancelled" } })
-    if(d.paid) pay(d.buyer, d.price, "cancel", ref)
-    if(d.bonded && d.relay != None) pay(d.seller, d.fee, "cancel", ref)
     Chain.event(Cancelled(ref))
 
   stateful function release(ref : string, d : deal) =
     put(state{ deals[ref] = d{ state = "released" } })
-    switch(d.relay)
-      None => pay(d.seller, d.price, "release", ref)
-      Some(r) =>
-        if(d.fee > 0)
-          pay(r, d.fee, "fee", ref)
-          Chain.event(FeePaid(r, d.fee, ref))
-        pay(d.seller, d.price, "release", ref)          // the price less the fee, plus its bond back (= the fee)
+    pay(d.seller, d.price, "release", ref)
     Chain.event(Released(d.seller, d.price, ref))
 
   stateful function refund(ref : string, d : deal) =
     put(state{ deals[ref] = d{ state = "refunded" } })
     pay(d.buyer, d.price, "refund", ref)
-    switch(d.relay)
-      None => ()
-      Some(r) =>
-        if(d.fee > 0)
-          pay(r, d.fee, "fee", ref)                                    // from the seller's bond
-          Chain.event(FeePaid(r, d.fee, ref))
     Chain.event(Refunded(d.buyer, d.price, ref))
 
   stateful function pay(to : address, amount : int, why : string, ref : string) =
